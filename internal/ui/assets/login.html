@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>登录 · 全端总控</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="login-body">
+
+<main class="login-shell">
+  <section class="login-card" aria-labelledby="login-title">
+    <div class="login-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="2.6"/><circle cx="5.5" cy="17" r="2.6"/><circle cx="18.5" cy="17" r="2.6"/><path d="M10.4 7.7 7 14.7M13.6 7.7 17 14.7M8.1 17h7.8"/></svg>
+      </div>
+      <div>
+        <div class="brand-name">全端总控</div>
+        <div class="brand-sub">farm console</div>
+      </div>
+    </div>
+
+    <div class="login-heading">
+      <h1 id="login-title">登录控制台</h1>
+      <p>输入启动面板时显示的访问密码。</p>
+    </div>
+
+    <form id="login-form" novalidate>
+      <label class="login-label" for="login-password">访问密码</label>
+      <div class="login-input">
+        <input id="login-password" name="password" type="password" autocomplete="current-password"
+               placeholder="请输入密码" spellcheck="false" autofocus required>
+        <button type="button" class="login-reveal" id="login-reveal" aria-label="显示密码">显示</button>
+      </div>
+
+      <label class="login-check">
+        <input type="checkbox" id="login-remember" checked>
+        <span>24 小时内免登录（重启面板也有效）</span>
+      </label>
+
+      <div class="login-error" id="login-error" role="alert" hidden></div>
+
+      <button type="submit" class="btn primary login-submit" id="login-submit">登录</button>
+    </form>
+
+    <p class="login-hint">
+      密码在启动终端里；忘了可在服务器运行 <code>farm ui password</code> 查看。
+    </p>
+  </section>
+
+  <div class="login-foot">
+    <span>全端总控 · 本机控制台</span>
+    <button type="button" class="login-theme" id="login-theme">切换主题</button>
+  </div>
+</main>
+
+<script src="/assets/login.js"></script>
+</body>
+</html>

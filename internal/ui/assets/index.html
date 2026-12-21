@@ -1,0 +1,919 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>全端总控 · farm</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Crect width=%2724%27 height=%2724%27 rx=%276%27 fill=%27%230071e3%27/%3E%3Cg fill=%27none%27 stroke=%27white%27 stroke-width=%271.8%27 stroke-linecap=%27round%27%3E%3Ccircle cx=%2712%27 cy=%276%27 r=%272.2%27/%3E%3Ccircle cx=%276%27 cy=%2717%27 r=%272.2%27/%3E%3Ccircle cx=%2718%27 cy=%2717%27 r=%272.2%27/%3E%3Cpath d=%27M10.5 8 7.5 15M13.5 8l3 7M8.2 17h7.6%27/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body data-readonly="true">
+
+<svg class="svg-sprite" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="2.6"/><circle cx="5.5" cy="17" r="2.6"/><circle cx="18.5" cy="17" r="2.6"/><path d="M10.4 7.7 7 14.7M13.6 7.7 17 14.7M8.1 17h7.8"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-hub" viewBox="0 0 24 24"><circle cx="18" cy="5.5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="18.5" r="2.6"/><path d="M8.4 13.2 15.6 17M15.6 7 8.4 10.8"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8.5 6.5h12M8.5 12h12M8.5 17.5h12"/><circle cx="4.2" cy="6.5" r="1"/><circle cx="4.2" cy="12" r="1"/><circle cx="4.2" cy="17.5" r="1"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.2 19 6v5.4c0 4.5-3 7.5-7 9.4-4-1.9-7-4.9-7-9.4V6z"/><path d="m9.2 12 1.9 1.9 3.8-3.8"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.56 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.1 1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 4.5V10H15"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.6"/><path d="M12 2.5v2M12 19.5v2M4.3 4.3l1.4 1.4M18.3 18.3l1.4 1.4M2.5 12h2M19.5 12h2M4.3 19.7l1.4-1.4M18.3 5.7l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 13.2A8.5 8.5 0 1 1 10.8 3.5a6.8 6.8 0 0 0 9.7 9.7z"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3.5V12"/><path d="M7.2 6.6a7.5 7.5 0 1 0 9.6 0"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.6 21 20H3z"/><path d="M12 9.5v4.7M12 17.3h.01"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5.5 6.5 6.5L9 18.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11.5" height="11.5" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="3.4"/><path d="m10 13 8.5-8.5M15 5.5l3 3M18 2.5l3 3"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6.5 7l1 13h9l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11"/><path d="m7.5 10 4.5 4.5L16.5 10"/><path d="M4.5 19.5h15"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 21h7M12 17v4"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6.5" rx="2"/><rect x="3" y="13.5" width="18" height="6.5" rx="2"/><path d="M7 7.2h.01M7 16.7h.01"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4.5 17 5.5-5-5.5-5"/><path d="M12 19h7.5"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5.5M15 3v5.5"/><path d="M6.5 8.5h11V12a5.5 5.5 0 0 1-11 0z"/><path d="M12 17.5V21"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="m20 4-8.5 8.5"/><path d="M18 14.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3.5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></symbol>
+    <symbol id="i-disk" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.6"/><path d="M12 3.5v5.9M12 14.6v5.9"/></symbol>
+    <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M12 3.2 19 6v5.4c0 4.5-3 7.5-7 9.4-4-1.9-7-4.9-7-9.4V6z"/><path d="m9.2 12 1.9 1.9 3.8-3.8"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-logo"/></svg></div>
+      <div class="brand-text">
+        <div class="brand-name">全端总控</div>
+        <div class="brand-sub">farm console</div>
+      </div>
+    </div>
+
+    <nav class="nav" aria-label="主导航">
+      <div class="nav-group">
+        <button class="nav-item" data-view="fleet" aria-current="page">
+          <svg class="ic" aria-hidden="true"><use href="#i-grid"/></svg><span>概览</span>
+          <span class="nav-count" id="nav-online">–</span>
+        </button>
+        <button class="nav-item" data-view="hubs">
+          <svg class="ic" aria-hidden="true"><use href="#i-hub"/></svg><span>Hub</span>
+          <span class="nav-dot" id="nav-hub-dot" data-state="idle"></span>
+        </button>
+      </div>
+      <div class="nav-group">
+        <button class="nav-item" data-view="jobs">
+          <svg class="ic" aria-hidden="true"><use href="#i-list"/></svg><span>任务</span>
+          <span class="nav-badge" id="nav-jobs-badge" hidden></span>
+        </button>
+        <button class="nav-item" data-view="audit">
+          <svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg><span>记录</span>
+        </button>
+      </div>
+      <div class="nav-group">
+        <button class="nav-item" data-view="settings">
+          <svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg><span>设置</span>
+        </button>
+      </div>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="hub-mini" id="hub-mini" aria-label="hub 状态"></div>
+      <div class="foot-row">
+        <button type="button" class="ver" id="ver" aria-label="检查版本更新"><span id="ver-text">farm —</span><i class="ver-dot" id="ver-drift" hidden></i></button>
+        <div class="foot-actions">
+          <button class="icon-btn" id="theme" aria-label="切换深色 / 浅色" title="切换深色 / 浅色">
+            <svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg>
+          </button>
+          <button class="icon-btn" id="logout" aria-label="退出登录" title="退出登录">
+            <svg class="ic" aria-hidden="true"><use href="#i-power"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-heading">
+        <h1 class="topbar-title" id="view-title">概览</h1>
+        <p class="topbar-sub" id="view-sub">所有设备的在线状态、负载与磁盘余量</p>
+      </div>
+      <div class="topbar-actions">
+        <span class="badge mute" id="ro-badge" hidden></span>
+        <span class="sync" id="sync">—</span>
+        <button class="icon-btn" id="refresh" aria-label="立即刷新" title="立即刷新">
+          <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="content" id="content">
+
+      <!-- 概览 -->
+      <section class="view" id="view-fleet">
+        <div class="hero" id="fleet-hero">
+          <div class="hero-copy">
+            <div class="hero-eyebrow">设备舰队</div>
+            <div class="hero-number"><span id="hero-online">–</span><span class="hero-total">/ <span id="hero-total">–</span></span></div>
+            <div class="hero-sub" id="hero-sub">正在读取设备状态…</div>
+          </div>
+          <div class="hero-side">
+            <div class="hero-badge" id="hero-badge" data-state="idle"><i></i><span>读取中</span></div>
+            <div class="hero-metrics" role="group" aria-label="舰队关键指标">
+              <button type="button" class="hero-metric action" id="hero-anomaly-card" title="查看异常任务">
+                <span class="hero-metric-label">异常任务</span>
+                <b class="hero-metric-value" id="hero-anomaly">—</b>
+                <span class="hero-metric-note" id="hero-anomaly-note">正在读取…</span>
+              </button>
+              <div class="hero-metric">
+                <span class="hero-metric-label">运行 / 排队</span>
+                <b class="hero-metric-value compact"><span id="hero-running">—</span><em>/</em><span id="hero-queued">—</span></b>
+                <span class="hero-metric-note" id="hero-run-note">全部设备</span>
+              </div>
+              <div class="hero-metric">
+                <span class="hero-metric-label">Hub 延迟</span>
+                <b class="hero-metric-value" id="hero-latency">—</b>
+                <span class="hero-metric-note" id="hero-latency-note">等待连接</span>
+              </div>
+              <button type="button" class="hero-metric action" id="hero-version-card" title="查看舰队版本分布">
+                <span class="hero-metric-label">舰队版本</span>
+                <b class="hero-metric-value small" id="hero-version">—</b>
+                <span class="hero-metric-note" id="hero-version-note">—</span>
+              </button>
+            </div>
+          </div>
+          <div class="hero-glow" aria-hidden="true"></div>
+        </div>
+
+        <div class="toolbar fleet-toolbar" id="fleet-toolbar">
+          <div class="search">
+            <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="q" type="search" placeholder="搜索别名 / ID / 主机名 / 池" aria-label="搜索设备" autocomplete="off">
+            <kbd class="search-kbd" aria-hidden="true">/</kbd>
+          </div>
+          <div class="seg" id="fleet-filter" role="tablist" aria-label="设备筛选">
+            <button role="tab" data-filter="all" aria-selected="true">全部</button>
+            <button role="tab" data-filter="online" aria-selected="false">在线</button>
+            <button role="tab" data-filter="pending" aria-selected="false">待接入</button>
+            <button role="tab" data-filter="offline" aria-selected="false">离线</button>
+            <button role="tab" data-filter="pool" aria-selected="false">算力池</button>
+          </div>
+          <span class="toolbar-meta" id="fleet-meta"></span>
+          <span class="spacer"></span>
+          <button class="btn" id="dispatch-toggle" data-exec-only title="开启或关闭全部任务分摊；关闭会等存量池任务跑完">
+            <svg class="ic" aria-hidden="true"><use href="#i-hub"/></svg><span id="dispatch-label">分摊 —</span>
+          </button>
+          <button class="btn" id="fleet-update-btn" data-exec-only title="把在线设备逐台滚到当前控制台版本">
+            <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span id="fleet-update-label">更新 farm</span>
+          </button>
+          <button class="btn primary add-node-btn" id="add-node" data-exec-only>
+            <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>添加设备
+          </button>
+        </div>
+
+        <div class="fleet-warn-note" id="fleet-warn-note" role="status" hidden></div>
+
+        <div class="fleet-update-bar" id="fleet-update-bar" role="status" aria-live="polite" hidden>
+          <div class="fu-head">
+            <span class="fu-dot" id="fu-dot"></span>
+            <b id="fu-title">正在更新 farm</b>
+            <span class="fu-sub" id="fu-sub"></span>
+          </div>
+          <div class="fu-track" aria-hidden="true"><i id="fu-fill"></i></div>
+        </div>
+
+        <div class="offline-state" id="fleet-offline" hidden>
+          <div class="offline-icon"><svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg></div>
+          <h2 id="fleet-offline-title">还没连上 hub</h2>
+          <p id="fleet-offline-text">本机没有可用的 hub 连接。先确认 hub 正在运行、这台机器能进组网。</p>
+          <div class="offline-error" id="fleet-offline-error" hidden></div>
+          <div class="offline-cmds" id="fleet-offline-cmds">
+            <div class="offline-cmd"><span>还没有 hub？先在一台常开机上安装</span><code>install-hub.sh / install-hub.ps1</code></div>
+            <div class="offline-cmd"><span>本机接入 hub</span><code>farm login https://&lt;hub&gt;:8710 --token &lt;管理员令牌&gt;</code></div>
+          </div>
+          <div class="offline-actions">
+            <button class="btn" id="fleet-retry">
+              <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>重试连接
+            </button>
+          </div>
+        </div>
+
+        <div class="grid" id="node-grid"></div>
+      </section>
+
+      <!-- Hub -->
+      <section class="view" id="view-hubs" hidden>
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">当前 Hub</h2>
+            <p class="section-sub">连接、证书与运行指标集中在一页。</p>
+          </div>
+          <button class="btn" id="hub-change">
+            <svg class="ic" aria-hidden="true"><use href="#i-external"/></svg>更换 Hub
+          </button>
+        </div>
+        <div class="hub-top">
+          <div class="grid wide" id="hub-cards"></div>
+        </div>
+
+        <div class="panel hub-console">
+          <div class="hub-console-head">
+            <div>
+              <div class="panel-title">运行状态</div>
+              <div class="panel-sub">实时状态，每 8 秒刷新</div>
+            </div>
+            <span class="status-orb" id="hub-health-orb" data-state="idle" aria-hidden="true"></span>
+          </div>
+          <div class="hub-console-body">
+            <div class="hub-kpis">
+              <div class="hub-kpi">
+                <span class="hub-kpi-label">在线设备</span>
+                <b class="hub-kpi-value" id="m-nodes">—</b>
+                <span class="hub-kpi-note" id="m-nodes-note">—</span>
+              </div>
+              <div class="hub-kpi">
+                <span class="hub-kpi-label">运行时长</span>
+                <b class="hub-kpi-value" id="m-uptime">—</b>
+                <span class="hub-kpi-note" id="m-goroutines">—</span>
+              </div>
+              <div class="hub-kpi">
+                <span class="hub-kpi-label">任务总数</span>
+                <b class="hub-kpi-value" id="m-jobs">—</b>
+                <span class="hub-kpi-note" id="m-jobs-note">—</span>
+              </div>
+              <div class="hub-kpi">
+                <span class="hub-kpi-label">磁盘剩余</span>
+                <b class="hub-kpi-value" id="m-disk">—</b>
+                <span class="hub-kpi-note">hub 本地</span>
+              </div>
+            </div>
+            <div class="hub-dist">
+              <div class="hub-dist-head">
+                <span class="hub-dist-title">任务分布</span>
+                <span class="hub-dist-meta" id="m-jobs-total"></span>
+              </div>
+              <div class="bars" id="m-job-bars"></div>
+            </div>
+          </div>
+          <div class="hub-console-foot">
+            <span>审计 <b id="m-audit">—</b></span>
+            <span>数据库 <b id="m-db">—</b></span>
+            <span class="hub-foot-hint">审计默认保留 180 天</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 任务 -->
+      <section class="view" id="view-jobs" hidden>
+        <div class="toolbar jobs-toolbar">
+          <div class="seg" id="job-filter" role="tablist" aria-label="任务筛选">
+            <button role="tab" data-f="all" aria-selected="true">全部<span class="seg-count" data-count="all"></span></button>
+            <button role="tab" data-f="queued" aria-selected="false">排队<span class="seg-count" data-count="queued"></span></button>
+            <button role="tab" data-f="running" aria-selected="false">运行中<span class="seg-count" data-count="running"></span></button>
+            <button role="tab" data-f="abnormal" aria-selected="false">异常<span class="seg-count" data-count="abnormal"></span></button>
+            <button role="tab" data-f="failed" aria-selected="false">失败<span class="seg-count" data-count="failed"></span></button>
+            <button role="tab" data-f="unknown" aria-selected="false">未知<span class="seg-count" data-count="unknown"></span></button>
+          </div>
+          <span class="toolbar-meta" id="jobs-meta"></span>
+          <span class="spacer"></span>
+          <div class="pager">
+            <button class="ghost-btn" id="jobs-prev" disabled>上一页</button>
+            <span class="pager-now" id="jobs-page">1</span>
+            <button class="ghost-btn" id="jobs-next" disabled>下一页</button>
+          </div>
+        </div>
+
+        <div class="toolbar job-filters">
+          <select id="job-node" class="select" aria-label="按设备筛选任务"></select>
+          <div class="search compact">
+            <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="job-q" type="search" placeholder="筛选命令关键词" aria-label="筛选命令关键词" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="seg seg-time" id="job-time" role="tablist" aria-label="时间范围">
+            <button role="tab" data-range="all" aria-selected="true">全部</button>
+            <button role="tab" data-range="today" aria-selected="false">今天</button>
+            <button role="tab" data-range="7d" aria-selected="false">近 7 天</button>
+          </div>
+          <span class="toolbar-meta" id="jobs-filter-meta"></span>
+          <span class="spacer"></span>
+          <button class="btn sm" id="jobs-export">
+            <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>导出 CSV
+          </button>
+          <button class="btn sm" id="jobs-gc" data-exec-only>
+            <svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>清理
+          </button>
+        </div>
+
+        <div class="bulkbar" id="jobs-bulk" hidden>
+          <span><b id="jobs-selected">0</b> 条已选</span>
+          <button class="btn sm" id="jobs-bulk-cancel" data-exec-only>批量撤销</button>
+          <button class="ghost-btn" id="jobs-clear-select">清除选择</button>
+        </div>
+
+        <div class="table-wrap jobs-table-wrap">
+          <table class="table jobs-table">
+            <thead>
+              <tr>
+                <th scope="col" class="pick"><input type="checkbox" id="jobs-all" aria-label="全选本页"></th>
+                <th scope="col">任务</th>
+                <th scope="col">设备</th>
+                <th scope="col">命令</th>
+                <th scope="col">状态 &amp; 原因</th>
+                <th scope="col" class="num">退出 / 耗时</th>
+                <th scope="col" class="num">开始</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-body"></tbody>
+          </table>
+        </div>
+        <p class="footnote">行内按 Enter / Space 打开详情；任务权重在设备设置里调整。优先级 1 很低、3 普通、5 紧急。</p>
+      </section>
+
+      <!-- 记录 -->
+      <section class="view" id="view-audit" hidden>
+        <div class="toolbar audit-toolbar">
+          <div class="search">
+            <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="a-action" list="audit-actions" placeholder="动作：submit / cancel / node_patch" aria-label="按动作筛选" autocomplete="off" spellcheck="false">
+          </div>
+          <select id="a-node" class="select" aria-label="按设备筛选"></select>
+          <select id="a-caller" class="select" aria-label="按来源筛选">
+            <option value="">全部来源</option>
+            <option value="cli">cli</option>
+            <option value="admin">admin</option>
+            <option value="agent">agent</option>
+            <option value="hub">hub</option>
+          </select>
+          <input id="a-since" class="date-input" type="date" aria-label="起始日期" title="起始日期（本地时间，含当天）">
+          <span class="range-sep" aria-hidden="true">–</span>
+          <input id="a-until" class="date-input" type="date" aria-label="结束日期" title="结束日期（本地时间，含当天）">
+          <button class="btn sm" id="a-refresh">刷新</button>
+          <button class="btn sm" id="a-export">
+            <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>导出 CSV
+          </button>
+          <span class="toolbar-meta" id="a-meta">—</span>
+        </div>
+
+        <datalist id="audit-actions">
+          <option value="submit"></option>
+          <option value="submit_rejected"></option>
+          <option value="danger_blocked"></option>
+          <option value="cancel"></option>
+          <option value="job_result"></option>
+          <option value="job_result_stale"></option>
+          <option value="job_resolve"></option>
+          <option value="job_gc"></option>
+          <option value="admin_state"></option>
+          <option value="admin_rotate"></option>
+          <option value="node_add"></option>
+          <option value="node_remove"></option>
+          <option value="node_patch"></option>
+          <option value="node_rename"></option>
+          <option value="node_expired"></option>
+        </datalist>
+
+        <div class="table-wrap">
+          <table class="table audit-table">
+            <thead>
+              <tr>
+                <th scope="col">时间</th>
+                <th scope="col">操作者</th>
+                <th scope="col">设备</th>
+                <th scope="col">操作</th>
+                <th scope="col">内容</th>
+                <th scope="col">结果</th>
+              </tr>
+            </thead>
+            <tbody id="a-body"></tbody>
+          </table>
+        </div>
+
+        <div class="audit-foot">
+          <button class="btn sm" id="a-more" disabled>加载更多</button>
+          <span class="hint" id="a-end">按时间倒序，游标翻页</span>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section class="view" id="view-settings" hidden>
+        <div class="settings-grid">
+          <div class="alert-banner danger" id="pw-weak-banner" role="alert" hidden>
+            <span class="alert-icon"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg></span>
+            <div class="alert-copy">
+              <b>登录密码偏弱，建议立刻修改</b>
+              <p id="pw-weak-text">当前密码少于 6 位。</p>
+            </div>
+            <button class="btn sm" id="pw-weak-jump" type="button">去修改</button>
+          </div>
+
+          <section class="card service-card">
+            <div class="card-head">
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-power"/></svg></span>
+              <div class="card-heading">
+                <h2>控制台服务</h2>
+                <p>后台常驻，关掉浏览器也不影响；可在开机时自动启动。</p>
+              </div>
+              <span class="badge mute" id="svc-badge">读取中</span>
+            </div>
+            <div class="service-body">
+              <div class="service-state">
+                <span class="status-orb" id="svc-orb" data-state="idle"></span>
+                <div>
+                  <div class="service-name" id="svc-state">正在读取…</div>
+                  <div class="service-note" id="svc-note">—</div>
+                </div>
+              </div>
+              <div class="service-meta">
+                <span>服务名 <code>farm-ui</code></span>
+                <span>启动类型 <b id="svc-start-type">—</b></span>
+              </div>
+              <label class="toggle-row">
+                <div><b>开机自启</b><p>系统启动时自动拉起控制台服务。</p></div>
+                <span class="switch"><input type="checkbox" id="svc-auto"><i></i></span>
+              </label>
+              <div class="service-actions">
+                <button class="btn" id="svc-start">启动</button>
+                <button class="btn" id="svc-stop">停止</button>
+                <button class="btn" id="svc-restart">重启</button>
+              </div>
+            </div>
+          </section>
+
+          <div class="settings-duo">
+          <section class="card theme-card">
+            <div class="card-head">
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-sun"/></svg></span>
+              <div class="card-heading">
+                <h2>外观主题</h2>
+                <p>手机端隐藏侧栏后，也能在这里切换深浅色。</p>
+              </div>
+            </div>
+            <div class="seg theme-seg" id="theme-mode" role="tablist" aria-label="外观主题">
+              <button type="button" role="tab" data-mode="system" aria-selected="true">跟随系统</button>
+              <button type="button" role="tab" data-mode="light" aria-selected="false">浅色</button>
+              <button type="button" role="tab" data-mode="dark" aria-selected="false">深色</button>
+            </div>
+            <p class="hint">选择「跟随系统」时，系统切换深浅色会自动同步。</p>
+          </section>
+
+          <section class="card conn-card">
+            <div class="card-head">
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-hub"/></svg></span>
+              <div class="card-heading">
+                <h2>当前连接</h2>
+                <p>本机正在连接的 Hub。</p>
+              </div>
+              <span class="badge mute" id="st-hub-status">读取中</span>
+            </div>
+            <dl class="stat-list">
+              <div><dt>Hub 地址</dt><dd id="st-hub">—</dd></div>
+              <div><dt>当前线路</dt><dd id="st-active">—</dd></div>
+              <div><dt>执行模式</dt><dd id="st-mode">—</dd></div>
+              <div><dt>面板版本</dt><dd id="st-version">—</dd></div>
+            </dl>
+          </section>
+          </div>
+
+          <section class="card password-card">
+            <div class="card-head">
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg></span>
+              <div class="card-heading">
+                <h2>修改密码</h2>
+                <p>改完立即生效，其他已登录窗口会退出。</p>
+              </div>
+            </div>
+            <form id="pw-form" class="password-form" autocomplete="off">
+              <div class="field">
+                <label for="pw-old">当前密码</label>
+                <input id="pw-old" type="password" autocomplete="current-password" placeholder="输入当前密码">
+              </div>
+              <div class="field">
+                <label for="pw-new">新密码</label>
+                <input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 个字符">
+              </div>
+              <div class="field">
+                <label for="pw-confirm">确认新密码</label>
+                <input id="pw-confirm" type="password" autocomplete="new-password" placeholder="再输一次新密码">
+              </div>
+              <div class="pw-actions">
+                <button class="btn primary" id="pw-save" type="submit">保存新密码</button>
+              </div>
+            </form>
+            <p class="readonly-hint">忘记密码：在服务器终端运行 <code>farm ui password</code> 查看，或 <code>farm ui password --set 新密码</code> 重置。</p>
+          </section>
+
+          <section class="card danger-zone">
+            <div class="card-head">
+              <span class="card-icon danger"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg></span>
+              <div class="card-heading">
+                <h2>维护操作</h2>
+                <p>这些操作立即生效，执行前先确认。</p>
+              </div>
+            </div>
+            <div class="danger-row">
+              <div>
+                <b>重读设备配置</b>
+                <p>让 Hub 重新读取设备配置，不重启服务，也不影响正在跑的任务。</p>
+              </div>
+              <button class="btn" id="st-reload" data-exec-only>
+                <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>重读配置
+              </button>
+            </div>
+          </section>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<div class="scrim" id="scrim" hidden></div>
+
+<aside class="drawer" id="drawer" hidden aria-label="任务详情" aria-modal="true" role="dialog">
+  <div class="drawer-head">
+    <div>
+      <div class="drawer-title" id="d-title">任务</div>
+      <div class="drawer-sub" id="d-sub"></div>
+    </div>
+    <button class="icon-btn" id="d-close" aria-label="关闭">
+      <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body">
+    <dl class="kv" id="d-kv"></dl>
+    <div class="token-reveal" id="d-token" hidden></div>
+    <div class="output-head" id="d-output-head">
+      <div class="output-title">
+        <span class="live-pill" id="d-live" hidden><i></i>实时输出中</span>
+        <span id="d-out-meta">输出</span>
+      </div>
+      <div class="output-tools">
+        <label class="mini-check"><input type="checkbox" id="d-autoscroll" checked>自动滚底</label>
+        <button class="ghost-btn" id="d-copy" type="button">复制输出</button>
+      </div>
+    </div>
+    <pre class="output tall" id="d-out" tabindex="0" aria-live="polite"></pre>
+    <div class="drawer-callout" id="d-callout" hidden></div>
+    <div class="drawer-actions" id="d-actions"></div>
+  </div>
+</aside>
+
+<dialog class="modal node-modal" id="node-dialog" aria-labelledby="nd-title">
+  <form id="node-form">
+    <div class="modal-head">
+      <div class="modal-identity">
+        <span class="node-orb" id="nd-orb" data-state="idle"></span>
+        <div>
+          <div class="drawer-title" id="nd-title">设备设置</div>
+          <div class="drawer-sub" id="nd-sub"></div>
+        </div>
+      </div>
+      <button type="button" class="icon-btn" id="nd-close" aria-label="关闭">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="node-summary" id="nd-info"></div>
+
+      <div class="form-section">
+        <div class="form-section-title">基本信息</div>
+        <div class="form-grid two">
+          <div class="field">
+            <label for="nd-alias">显示名</label>
+            <input id="nd-alias" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="nd-note">备注</label>
+            <input id="nd-note" autocomplete="off">
+          </div>
+        </div>
+      </div>
+
+      <div class="form-section">
+        <div class="form-section-title">调度与任务池</div>
+        <div class="field">
+          <label>任务池 <span class="opt">不选 = 不自动接任务</span></label>
+          <div class="pool-picker" id="nd-pool-picker" role="group" aria-label="任务池"></div>
+          <div class="pool-input-row">
+            <input id="nd-pools" autocomplete="off" spellcheck="false" placeholder="build, light">
+            <button type="button" class="btn sm" id="nd-pools-all">全部任务池</button>
+            <button type="button" class="btn sm" id="nd-pools-clear">清空</button>
+          </div>
+          <p class="hint">池名是自由字符串，不是系统内置；任务带 <code>--pool build</code> 时只会派到带这个池的设备。</p>
+        </div>
+        <div class="form-grid two">
+          <div class="field">
+            <label for="nd-slots">任务位 <span class="opt">同时最多跑几个任务；留空不改</span></label>
+            <input id="nd-slots" type="number" min="1" step="1" placeholder="例如 2">
+          </div>
+          <div class="field">
+            <label for="nd-metered">使用手机流量</label>
+            <select id="nd-metered">
+              <option value="">不改</option>
+              <option value="true">是，不自动接任务</option>
+              <option value="false">否</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label>任务派发强度</label>
+            <div class="seg" id="nd-strength" role="tablist" aria-label="任务派发强度">
+              <button type="button" role="tab" data-strength="low" aria-selected="false">低</button>
+              <button type="button" role="tab" data-strength="default" aria-selected="true">默认</button>
+              <button type="button" role="tab" data-strength="high" aria-selected="false">高</button>
+            </div>
+            <p class="hint" id="nd-strength-hint">默认 = 按设备性能自动调整任务派发强度；不了解这个设置就选默认。高 = 这台机器性能好，会多派任务；低 = 少派任务。</p>
+          </div>
+          <div class="field">
+            <label for="nd-overflow">满员时多接 1 个</label>
+            <select id="nd-overflow">
+              <option value="">不改</option>
+              <option value="true">允许</option>
+              <option value="false">不允许</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <details class="advanced">
+        <summary>更多设置 <span>可访问目录</span></summary>
+        <div class="form-grid two">
+          <div class="field">
+            <label for="nd-dirs">可访问目录 <span class="opt">分号分隔；留空不改</span></label>
+            <input id="nd-dirs" autocomplete="off" spellcheck="false" placeholder="D:\farm-work;D:\projects">
+          </div>
+        </div>
+      </details>
+
+      <div class="node-ops">
+        <div class="node-ops-title">设备操作</div>
+        <div class="node-ops-actions" id="nd-actions"></div>
+        <p class="hint">保存后立即生效，不重启设备上的 agent。设备 ID 改名需要重装，这里不提供。</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" id="nd-cancel">取消</button>
+      <button type="submit" class="btn primary" id="nd-save">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="modal node-wizard" id="add-node-dialog" aria-labelledby="an-title">
+  <form id="add-node-form">
+    <div class="modal-head">
+      <div>
+        <div class="drawer-title" id="an-title">添加设备</div>
+        <div class="drawer-sub">填好设置，直接拿安装包。以后也能在设备设置里改。</div>
+      </div>
+      <button type="button" class="icon-btn" id="an-close" aria-label="关闭">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <ol class="wizard-steps" id="an-steps" aria-label="添加设备步骤">
+        <li class="active" data-step="1"><span>1</span>设置</li>
+        <li data-step="2"><span>2</span>安装包</li>
+      </ol>
+      <div class="form-error" id="an-error" role="alert" hidden></div>
+
+      <section class="wizard-step" data-step="1" id="an-step-1">
+        <p class="step-lede">不用选设备类型了：选好系统，任务位、任务池和派发强度直接在这里改。</p>
+        <div class="form-grid two">
+          <div class="field">
+            <label>系统</label>
+            <div class="seg" id="an-os" role="tablist" aria-label="系统">
+              <button type="button" role="tab" data-os="windows" aria-selected="true">Windows</button>
+              <button type="button" role="tab" data-os="linux" aria-selected="false">Linux</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="an-alias">显示名 <span class="opt">留空用设备 id</span></label>
+            <input id="an-alias" autocomplete="off" maxlength="48" placeholder="比如：剪辑工位 01">
+          </div>
+          <div class="field">
+            <label for="an-slots">任务位 <span class="opt">同时最多跑几个任务</span></label>
+            <input id="an-slots" type="number" min="1" step="1" inputmode="numeric" placeholder="默认 2">
+          </div>
+          <div class="field">
+            <label for="an-vip">组网地址末段 <span class="opt">可选，留空自动分配</span></label>
+            <div class="input-prefix">
+              <span>10.144.0.</span>
+              <input id="an-vip" type="number" min="2" max="254" step="1" inputmode="numeric" placeholder="自动">
+            </div>
+          </div>
+        </div>
+        <div class="field full">
+          <label>任务派发强度</label>
+          <div class="seg" id="an-strength" role="tablist" aria-label="任务派发强度">
+            <button type="button" role="tab" data-strength="low" aria-selected="false">低</button>
+            <button type="button" role="tab" data-strength="default" aria-selected="true">默认</button>
+            <button type="button" role="tab" data-strength="high" aria-selected="false">高</button>
+          </div>
+          <p class="hint" id="an-strength-hint">默认 = 加入后按设备性能自动调整接单量。<b>不了解这个设置就选默认</b>；高 = 这台机器性能好，会多派任务；低 = 少派任务。</p>
+        </div>
+        <div class="field full">
+          <label for="an-pools">任务池 <span class="opt">可选，留空 = 不自动接任务</span></label>
+          <input id="an-pools" autocomplete="off" spellcheck="false" placeholder="比如 build, light">
+          <p class="hint">任务池决定哪些池任务会分到这台机器；名称是自由字符串。</p>
+        </div>
+        <details class="advanced">
+          <summary>更多设置 <span>设备 ID、可访问目录</span></summary>
+          <div class="form-grid two">
+            <div class="field">
+              <label for="an-id">设备 ID <span class="opt">留空自动编号</span></label>
+              <input id="an-id" autocomplete="off" spellcheck="false" placeholder="pc3 / work9">
+            </div>
+            <div class="field">
+              <label for="an-dirs">可访问目录 <span class="opt">分号分隔；留空用系统默认</span></label>
+              <input id="an-dirs" autocomplete="off" spellcheck="false" placeholder="D:\farm-work">
+            </div>
+          </div>
+        </details>
+        <p class="hint">组网地址末段就是 VIP：设备在 EasyTier 组网 10.144.0.0/24 里的地址最后一段，用来互相访问；留空自动分配，范围 2–254。</p>
+      </section>
+
+      <section class="wizard-step" data-step="2" id="an-step-2" hidden>
+        <div class="result-hero">
+          <span class="result-check"><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg></span>
+          <div>
+            <div class="result-title">设备已登记</div>
+            <div class="result-sub">把安装包拷到新机器，解压后按包内指引安装。</div>
+          </div>
+        </div>
+        <dl class="kv result-kv">
+          <dt>设备 ID</dt><dd id="an-result-id">—</dd>
+          <dt>显示名</dt><dd id="an-result-alias">—</dd>
+          <dt>组网地址</dt><dd id="an-result-vip">—</dd>
+          <dt>系统</dt><dd id="an-result-os">—</dd>
+          <dt>任务位</dt><dd id="an-result-slots">—</dd>
+          <dt>派发强度</dt><dd id="an-result-strength">—</dd>
+        </dl>
+        <div class="kit-box">
+          <div class="kit-title">获取安装包</div>
+          <div class="kit-actions" id="an-kits"></div>
+          <details class="other-kit" id="an-other-kit">
+            <summary>获取另一系统的安装包</summary>
+            <div class="kit-actions" id="an-other-kit-link"></div>
+          </details>
+          <p class="hint">「压缩包下载」直接下载；「生成文件夹」会展开到本机桌面。包内含该设备的令牌，请不要转发或留在公共目录。</p>
+        </div>
+      </section>
+    </div>
+    <div class="modal-foot wizard-foot">
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="an-cancel">取消</button>
+      <button type="submit" class="btn primary" id="an-next">下一步</button>
+      <button type="button" class="btn primary" id="an-done" hidden>完成</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="modal confirm-modal" id="confirm-dialog" aria-labelledby="cf-title">
+  <form id="confirm-form">
+    <div class="modal-head">
+      <div>
+        <div class="drawer-title" id="cf-title">确认操作</div>
+        <div class="drawer-sub" id="cf-sub"></div>
+      </div>
+      <button type="button" class="icon-btn" id="cf-close" aria-label="关闭">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="confirm-text" id="cf-text"></p>
+      <ul class="confirm-list" id="cf-list"></ul>
+      <div class="field" id="cf-field">
+        <label for="cf-input" id="cf-label">输入确认</label>
+        <input id="cf-input" autocomplete="off" spellcheck="false">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" id="cf-cancel">取消</button>
+      <button type="submit" class="btn danger" id="cf-ok" disabled>确认</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="modal version-modal" id="version-dialog" aria-labelledby="vd-title">
+  <div class="modal-head">
+    <div>
+      <div class="drawer-title" id="vd-title">舰队版本分布</div>
+      <div class="drawer-sub">所有已上报的 agent 版本；旧版会在概览卡片上标黄。</div>
+    </div>
+    <button type="button" class="icon-btn" id="vd-close" aria-label="关闭">
+      <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <div class="version-list" id="version-list"></div>
+    <div class="version-update">
+      <div>
+        <b>一键更新到 <span id="version-target">—</span></b>
+        <p>逐台排水 → 换二进制 → 回连验证，失败即停；已是最新和离线的设备自动跳过。</p>
+      </div>
+      <div class="version-update-actions">
+        <button class="btn primary" id="version-update-btn" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>更新全部设备
+        </button>
+        <span class="hint" id="version-update-hint"></span>
+      </div>
+      <div class="token-row">
+        <code id="version-update-cmd">farm update --target — --max 1</code>
+        <button class="btn sm" id="version-copy" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+        </button>
+      </div>
+    </div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" class="btn" id="vd-done">关闭</button>
+  </div>
+</dialog>
+
+<dialog class="modal hub-change-modal" id="hub-change-dialog" aria-labelledby="hc-title">
+  <div class="modal-head">
+    <div>
+      <div class="drawer-title" id="hc-title">更换 Hub</div>
+      <div class="drawer-sub">面板不在线切换；在新机器装好新 Hub 后，把本机控制台指向它。</div>
+    </div>
+    <button type="button" class="icon-btn" id="hc-close" aria-label="关闭">
+      <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+    </button>
+  </div>
+  <div class="modal-body">
+    <div class="seg" id="hc-os" role="tablist" aria-label="目标系统">
+      <button type="button" role="tab" data-os="linux" aria-selected="true">Linux</button>
+      <button type="button" role="tab" data-os="windows" aria-selected="false">Windows</button>
+    </div>
+
+    <div class="hub-cmd-group">
+      <div class="hub-cmd-label">① 新机器：安装 Hub</div>
+      <div class="token-row">
+        <code id="hc-install-cmd"></code>
+        <button class="btn sm" id="hc-copy-install" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+        </button>
+      </div>
+    </div>
+
+    <div class="hub-cmd-group">
+      <div class="hub-cmd-label">② 本机终端：指向新 Hub</div>
+      <div class="token-row">
+        <code id="hc-login-cmd"></code>
+        <button class="btn sm" id="hc-copy-login" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+        </button>
+      </div>
+      <p class="hint">管理员令牌在新 Hub 初始化输出里只打印一次。</p>
+    </div>
+
+    <div class="hub-cmd-group">
+      <div class="hub-cmd-label">③ 重启本机控制台</div>
+      <div class="token-row">
+        <code>farm ui</code>
+        <button class="btn sm" id="hc-copy-ui" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+        </button>
+      </div>
+    </div>
+
+    <div class="hub-cmd-group">
+      <div class="hub-cmd-label">安装包</div>
+      <a class="btn sm" id="hc-download" href="#" target="_blank" rel="noopener">
+        <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span id="hc-download-label"></span>
+      </a>
+    </div>
+
+    <p class="hint">新 Hub 不会自动同步旧 Hub 的节点表和任务库。</p>
+  </div>
+  <div class="modal-foot">
+    <span class="spacer"></span>
+    <button type="button" class="btn primary" id="hc-done">完成</button>
+  </div>
+</dialog>
+
+<div class="stopped-screen" id="stopped-screen" hidden role="dialog" aria-modal="true" aria-labelledby="stopped-title">
+  <div class="stopped-card">
+    <div class="stopped-icon"><svg class="ic" aria-hidden="true"><use href="#i-power"/></svg></div>
+    <h2 id="stopped-title">控制台已停止</h2>
+    <p>面板进程已经退出。需要时在服务器终端重新运行：</p>
+    <div class="stopped-cmd">
+      <code>farm ui</code>
+      <button class="btn sm" id="stopped-copy" type="button">
+        <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+      </button>
+    </div>
+    <button class="btn primary" id="stopped-retry" type="button">重新连接</button>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

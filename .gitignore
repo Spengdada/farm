@@ -1,0 +1,33 @@
+# 构建产物
+bin/
+dist/
+run/
+*.exe
+*.zip
+*.tar.gz
+
+# 运行时状态
+work/
+nodes.yaml
+token.key
+hub.crt
+hub.key
+farm.db
+*.token
+*.log
+
+# 运营文档与站点脚本（只在私有仓库保留）
+AGENTS.md
+docs/internal/
+docs/reports/
+p0/sites/
+p0/farm.env
+p0/conf/template.toml
+deploy/nodes.yaml
+deploy/cli.yaml
+
+# 工具状态
+.tmp/
+
+# 桌面端截图（本地展示，不进库）
+windows/manager/preview/

@@ -1,0 +1,3218 @@
+/* 全端总控 · farm console
+   无框架、单文件。所有数据来自 /api/*，渲染一律走 DOM 节点。 */
+'use strict';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const VIEW_TITLES = { fleet: '概览', hubs: 'Hub', jobs: '任务', audit: '记录', settings: '设置' };
+const VIEW_SUBS = {
+  fleet: '所有设备的在线状态、负载与磁盘余量',
+  hubs: '当前 Hub、证书与运行指标',
+  jobs: '按设备、命令与时间筛选；点行看实时输出',
+  audit: '谁在什么时候对哪台设备做了什么',
+  settings: '本机控制台、服务与外观设置',
+};
+
+const state = {
+  view: 'fleet',
+  overview: null,
+  overviewError: '',
+  jobs: [],
+  jobFilter: 'all',
+  jobsPage: 1,
+  jobsHasMore: false,
+  jobsTotal: 0,
+  metrics: null,
+  service: null,
+  serviceBusy: false,
+  audit: { rows: [], nextBefore: 0, loaded: false, loading: false, pending: false },
+  auditTimer: null,
+  editNode: '',
+  editStrength: 'default',
+  readOnly: false,
+  fleetFilter: 'all',
+  fleetAnimated: false,
+  q: '',
+  timer: null,
+  pollDelay: 8000,
+  pollFailures: 0,
+  session: null,
+  themeMode: 'system',
+  jobNode: '',
+  jobQ: '',
+  jobRange: 'all',
+  jobFilterMeta: '',
+  selectedJobs: new Set(),
+  watchES: null,
+  drawerJob: null,
+  drawerBytes: 0,
+  drawerHasOutput: false,
+  drawerTrigger: null,
+  drawerKind: '',
+  addNode: { step: 1, os: 'windows', strength: 'default', result: null },
+  versionCheck: null,
+  confirm: null,
+  hubChangeOs: 'linux',
+  fleetUpdate: null,
+  fuTimer: null,
+  fuHideTimer: null,
+};
+
+/* ------------------------------------------------------------------ 基础件 */
+
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k === 'dataset') Object.assign(n.dataset, v);
+    else if (k === 'style') n.style.cssText = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2).toLowerCase(), v);
+    else n.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+}
+
+function icon(name, cls = 'ic') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#i-' + name);
+  svg.append(use);
+  return svg;
+}
+
+async function api(method, path, body) {
+  const opt = { method, headers: {} };
+  if (body !== undefined) {
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opt);
+  if (res.status === 401) {
+    const next = location.pathname + location.search + location.hash;
+    location.replace('/login?next=' + encodeURIComponent(next));
+    throw new Error('登录已过期，请重新登录');
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
+  if (!res.ok) {
+    const err = new Error((data && data.error) || text || `HTTP ${res.status}`);
+    if (data && data.needs_confirm) err.needsConfirm = true;
+    throw err;
+  }
+  return data;
+}
+
+function toast(msg, kind = 'ok', ms = 3200) {
+  const box = $('#toasts');
+  const node = el('div', { class: 'toast ' + kind },
+    icon(kind === 'err' ? 'alert' : 'check'),
+    el('span', { text: msg }));
+  box.append(node);
+  setTimeout(() => {
+    node.style.transition = 'opacity .2s, transform .2s';
+    node.style.opacity = '0';
+    node.style.transform = 'translateY(-6px)';
+    setTimeout(() => node.remove(), 220);
+  }, ms);
+}
+
+function openConfirm(opts) {
+  return new Promise((resolve) => {
+    if (state.confirm) settleConfirm(false);
+    state.confirm = { resolve, requireText: opts.requireText || '', resolveOk: false };
+    $('#cf-title').textContent = opts.title || '确认操作';
+    $('#cf-sub').textContent = opts.sub || '';
+    $('#cf-text').textContent = opts.text || '';
+    $('#cf-list').replaceChildren(...(opts.items || []).map(t => el('li', { text: t })));
+    $('#cf-label').textContent = opts.inputLabel || '输入 ' + (opts.requireText || '') + ' 确认';
+    $('#cf-input').value = '';
+    $('#cf-field').hidden = !opts.requireText;
+    $('#cf-ok').textContent = opts.confirmLabel || '确认';
+    $('#cf-ok').className = 'btn ' + (opts.danger ? 'danger' : 'primary');
+    $('#cf-ok').disabled = !!opts.requireText;
+    $('#confirm-dialog').showModal();
+    setTimeout(() => (opts.requireText ? $('#cf-input') : $('#cf-ok')).focus(), 40);
+  });
+}
+
+function settleConfirm(ok) {
+  const c = state.confirm;
+  if (!c) return;
+  state.confirm = null;
+  $('#confirm-dialog').close();
+  c.resolve(ok);
+}
+
+function fmtTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d)) return '—';
+  return d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function fmtDur(a, b) {
+  if (!a) return '—';
+  const start = new Date(a).getTime();
+  const end = b ? new Date(b).getTime() : Date.now();
+  const s = Math.max(0, (end - start) / 1000);
+  if (s < 1) return Math.round(s * 1000) + 'ms';
+  if (s < 60) return s.toFixed(1) + 's';
+  const m = Math.floor(s / 60);
+  return m + 'm' + Math.round(s - m * 60) + 's';
+}
+
+function fmtGB(mb) {
+  if (!mb && mb !== 0) return '—';
+  return mb >= 1024 ? (mb / 1024).toFixed(1) + 'G' : Math.round(mb) + 'M';
+}
+
+function fmtUptime(sec) {
+  if (!sec && sec !== 0) return '—';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return d + 'd' + h + 'h';
+  if (h > 0) return h + 'h' + m + 'm';
+  return m + 'm' + Math.floor(sec % 60) + 's';
+}
+
+function fmtBytes(n) {
+  if (!n && n !== 0) return '—';
+  if (n >= 1 << 30) return (n / (1 << 30)).toFixed(2) + ' GB';
+  if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + ' MB';
+  if (n >= 1 << 10) return (n / (1 << 10)).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+function fmtDateTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d)) return '—';
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function fmtCount(n) {
+  return (n || 0).toLocaleString('zh-CN');
+}
+
+function fmtPct(n, total) {
+  if (!total || !n) return total ? '0%' : '—';
+  const p = Math.round((n / total) * 100);
+  return (p === 0 ? '<1' : String(p)) + '%';
+}
+
+function fmtRelative(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d)) return '—';
+  const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  if (s < 45) return '刚刚';
+  if (s < 3600) return Math.round(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.round(s / 3600) + ' 小时前';
+  if (s < 86400 * 30) return Math.round(s / 86400) + ' 天前';
+  return fmtDateTime(iso).slice(0, 10);
+}
+
+function fmtOfflineFor(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (days >= 1) return '离线 ' + days + ' 天';
+  const hours = Math.floor((Date.now() - d.getTime()) / 3600000);
+  if (hours >= 1) return '离线 ' + hours + ' 小时';
+  return '刚离线';
+}
+
+function versionParts(v) {
+  return String(v || '').replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+}
+
+function cmpVersion(a, b) {
+  const pa = versionParts(a), pb = versionParts(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x - y;
+  }
+  return 0;
+}
+
+function nodeName(id) {
+  const n = (state.overview?.nodes || []).find(x => x.node_id === id);
+  return n ? (n.alias || n.node_id) : (id || '—');
+}
+
+function jobRangeSince(range) {
+  if (range === 'today') {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.toISOString();
+  }
+  if (range === '7d') return new Date(Date.now() - 7 * 86400000).toISOString();
+  return '';
+}
+
+function csvEscape(v) {
+  let s = String(v === undefined || v === null ? '' : v);
+  // 防止 Excel 把任务命令当成公式执行。
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function downloadCSV(filename, rows) {
+  const text = '\ufeff' + rows.map(r => r.map(csvEscape).join(',')).join('\r\n');
+  const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = el('a', { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function selectSeg(container, attr, value) {
+  $$(container + ' button').forEach(b => b.setAttribute('aria-selected', String(b.dataset[attr] === value)));
+}
+
+function osLabel(os) {
+  if (os === 'linux') return 'Linux';
+  if (os === 'windows') return 'Windows';
+  return os || '—';
+}
+
+function vipLabel(vip) {
+  return Number.isInteger(Number(vip)) && Number(vip) > 0 ? '10.144.0.' + Number(vip) : '—';
+}
+
+function capsLabel(n) {
+  const caps = n.capabilities || n.caps;
+  if (Array.isArray(caps)) return caps.length ? caps.join('、') : '—';
+  if (typeof caps === 'string') return caps.trim() || '—';
+  return '—';
+}
+
+function kitHref(id, os) {
+  return `/api/node/${encodeURIComponent(id)}/kit?os=${encodeURIComponent(os)}`;
+}
+
+function kitActions(id, os, primary) {
+  const dirLabel = el('span', { text: '生成文件夹 · ' + osLabel(os) });
+  const dirBtn = el('button', {
+    class: 'btn sm',
+    type: 'button',
+    'data-exec-only': true,
+    title: '在本机桌面展开成文件夹',
+    onclick: async () => {
+      if (dirBtn.disabled) return;
+      dirBtn.disabled = true;
+      dirLabel.textContent = '生成中…';
+      try {
+        const r = await api('POST', `/api/node/${encodeURIComponent(id)}/kit/dir?os=${encodeURIComponent(os)}`);
+        toast('已生成到桌面：' + r.path, 'ok', 8000);
+      } catch (e) {
+        toast('生成文件夹失败：' + e.message, 'err', 7000);
+      } finally {
+        dirBtn.disabled = false;
+        dirLabel.textContent = '生成文件夹 · ' + osLabel(os);
+      }
+    },
+  }, icon('folder'), dirLabel);
+  return [
+    el('a', {
+      class: 'btn sm' + (primary ? ' primary' : ''),
+      href: kitHref(id, os),
+      download: true,
+      'data-exec-only': true,
+      title: '直接下载压缩包',
+    }, icon('download'), '压缩包 · ' + osLabel(os)),
+    dirBtn,
+  ];
+}
+
+function errorText(err) {
+  return err && err.message ? err.message : String(err || '未知错误');
+}
+
+const STATUS = {
+  ONLINE: { cls: 'ok', text: '在线' },
+  OFFLINE: { cls: 'mute', text: '离线' },
+};
+
+// pending_since 非零 = 身份已登记、但那台机器一次都没连上来（装 agent 之前的状态）。
+function isPendingNode(n) {
+  if (!n || !n.pending_since) return false;
+  const t = Date.parse(n.pending_since);
+  return !isNaN(t) && new Date(t).getFullYear() > 2000;
+}
+
+function nodeStatus(n) {
+  if (isPendingNode(n)) return { cls: 'info', text: '待接入', state: 'pending' };
+  if (n.conn_status !== 'ONLINE') return { cls: 'mute', text: '离线', state: 'idle' };
+  if (n.stale) return { cls: 'warn', text: '心跳过期', state: 'err' };
+  return { cls: 'ok', text: '在线', state: 'ok' };
+}
+
+function statusTip(st) {
+  if (st.text === '在线') return '在线：心跳正常，可以接收任务。';
+  if (st.text === '心跳过期') return '心跳过期：hub 在窗口内没收到上报，任务可能排到超时。';
+  if (st.state === 'pending') return '待接入：设备已登记、安装了 agent 之后才会连上来。12 小时内未接入会自动删除。';
+  return '离线：连接已断开，可能是关机、断网或 agent 未启动。';
+}
+
+const POOL_TIPS = {
+  build: '构建池：任务带 --pool build 时只会分到这些设备，通常跑编译、打包和产物构建。',
+  light: '轻量池：任务带 --pool light 时只分到这些设备，适合巡检、脚本、小工具等轻量活。',
+  'win-build': 'Windows 构建池：--pool win-build 的编译 / 打包任务专用。',
+  'ops-only': '仅运维池：只接 --pool ops-only 的运维任务，不参与普通派发。',
+};
+const POOL_LABELS = {
+  build: '构建', light: '轻量', 'win-build': 'Windows 构建', 'ops-only': '仅运维',
+};
+
+function poolTip(name) {
+  return POOL_TIPS[name] || `自定义任务池「${name}」：任务带 --pool ${name} 时只会分到带这个池的设备。`;
+}
+
+function poolLabel(name) {
+  return POOL_LABELS[name] || '自定义';
+}
+
+// 任务池是 nodes.yaml 里的自由字符串，不是系统枚举；这里把常见池和当前舰队
+// 实际出现的池合并，供设备设置里的多选和「全部任务池」使用。
+function fleetPools() {
+  const names = new Set(['build', 'light', 'win-build', 'ops-only']);
+  (state.overview?.nodes || []).forEach(n => (n.pools || []).forEach(p => names.add(p)));
+  return [...names];
+}
+
+function hasAllPools(n) {
+  const all = fleetPools();
+  return all.length > 0 && all.every(p => (n.pools || []).includes(p));
+}
+
+function chip(text, tip, cls) {
+  return el('span', { class: 'chip' + (cls ? ' ' + cls : ''), text, 'data-tip': tip });
+}
+
+const JOB_STATUS_FILTER = { all: '', queued: 'queued', running: 'running', abnormal: 'failed,unknown', failed: 'failed', unknown: 'unknown' };
+
+function jobStatus(s) {
+  switch (s) {
+    case 'done': return { cls: 'ok', text: '完成' };
+    case 'failed': return { cls: 'err', text: '失败' };
+    case 'unknown': return { cls: 'warn', text: '未知' };
+    case 'running': return { cls: 'info', text: '运行中' };
+    case 'queued': return { cls: 'mute', text: '排队' };
+    default: return { cls: 'mute', text: s || '—' };
+  }
+}
+
+function priorityLabel(p) {
+  return ({ 5: '紧急', 4: '高', 3: '普通', 2: '低', 1: '很低' })[p] || '普通';
+}
+
+function priorityClass(p) {
+  return p >= 4 ? 'info' : p <= 2 ? 'mute' : '';
+}
+
+/* ------------------------------------------------------------------ 视图切换 */
+
+function setView(view, opts = {}) {
+  if (!VIEW_TITLES[view]) view = 'fleet';
+  state.view = view;
+  $$('.nav-item').forEach(b => {
+    if (b.dataset.view === view) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
+  $$('.view').forEach(s => { s.hidden = s.id !== 'view-' + view; });
+  $('#view-title').textContent = VIEW_TITLES[view] || view;
+  const sub = $('#view-sub');
+  if (sub) sub.textContent = VIEW_SUBS[view] || '';
+  if (view === 'fleet') { state.fleetAnimated = false; loadOverview(); loadMetrics(); }
+  if (view === 'hubs') { loadOverview(); loadMetrics(); }
+  if (view === 'jobs') {
+    if (opts.jobFilter) {
+      state.jobFilter = opts.jobFilter;
+      selectSeg('#job-filter', 'f', state.jobFilter);
+    }
+    state.jobsPage = 1;
+    fillJobFilters();
+    loadMetrics();
+    loadJobs(1);
+  }
+  if (view === 'audit') { fillAuditFilters(); loadAudit(true); }
+  if (view === 'settings') { renderSettings(); loadService(); }
+  if (location.hash !== '#' + view) {
+    history.replaceState(null, '', location.pathname + location.search + '#' + view);
+  }
+  const content = $('#content');
+  if (content) content.scrollTop = 0;
+}
+
+/* ------------------------------------------------------------------ 概览 */
+
+async function loadOverview(silent = false) {
+  const btn = $('#refresh');
+  if (!silent) btn.classList.add('spin');
+  try {
+    const ov = await api('GET', '/api/overview');
+    state.overview = ov;
+    state.overviewError = '';
+    state.readOnly = ov.allow_exec !== undefined ? !ov.allow_exec : !!ov.read_only;
+    applyReadOnly();
+    clearFleetOffline();
+    renderHero();
+    renderHubMini();
+    renderFleet();
+    renderDispatch();
+    renderHubPage();
+    renderSettings();
+    $('#sync').textContent = '同步 ' + fmtTime(ov.at);
+    if (ov.version) {
+      const vt = $('#ver-text');
+      if (vt) vt.textContent = 'farm ' + ov.version;
+    }
+    return true;
+  } catch (e) {
+    const msg = errorText(e);
+    state.overviewError = msg;
+    $('#sync').textContent = '未连接';
+    renderHubFailure(msg);
+    renderSettings();
+    if (!state.overview) renderFleetOffline(msg);
+    return false;
+  } finally {
+    if (!silent) setTimeout(() => btn.classList.remove('spin'), 400);
+  }
+}
+
+function applyReadOnly() {
+  document.body.dataset.readonly = String(state.readOnly);
+  const badge = $('#ro-badge');
+  if (badge) badge.hidden = !state.readOnly;
+  $$('[data-exec-only]').forEach(n => { n.hidden = state.readOnly; });
+  if (state.readOnly && state.view === 'jobs' && state.jobs.some(j => j.status === 'queued' || j.status === 'running')) {
+    /* 任务仍然可以看，只是不能撤销 */
+  }
+}
+
+function renderHubFailure(msg) {
+  const badge = $('#hero-badge');
+  if (badge) {
+    badge.dataset.state = 'err';
+    badge.replaceChildren(el('i'), el('span', { text: 'Hub 未连接' }));
+  }
+  const mini = $('#hub-mini');
+  if (mini) mini.replaceChildren(el('div', { class: 'hub-mini-row down' },
+    el('span', { class: 'dot', dataset: { state: 'err' } }),
+    el('span', { class: 'lbl', text: 'hub 未连接' }),
+    el('span', { class: 'ms', text: '—' })));
+  const dot = $('#nav-hub-dot');
+  if (dot) dot.dataset.state = 'err';
+  const online = $('#nav-online');
+  if (online) online.textContent = '—';
+  const meta = $('#fleet-meta');
+  if (meta) meta.textContent = '未连接';
+  const heroSub = $('#hero-sub');
+  if (heroSub) heroSub.textContent = msg || '连不上 hub';
+  const navBadge = $('#nav-jobs-badge');
+  if (navBadge) navBadge.hidden = true;
+}
+
+function renderFleetOffline(msg) {
+  const box = $('#fleet-offline');
+  box.hidden = false;
+  $('#fleet-toolbar').hidden = true;
+  $('#node-grid').hidden = true;
+  const err = $('#fleet-offline-error');
+  if (msg) { err.hidden = false; err.textContent = msg; }
+  else { err.hidden = true; err.textContent = ''; }
+}
+
+function showFirstRunState() {
+  const box = $('#fleet-offline');
+  if (!box) return;
+  box.hidden = false;
+  $('#fleet-toolbar').hidden = true;
+  $('#node-grid').hidden = true;
+  $('#fleet-offline-title').textContent = '本机还没配置 hub';
+  $('#fleet-offline-text').textContent = '在终端运行 farm login 写入 hub 地址、管理员令牌和证书指纹，然后重启 farm ui。';
+  $('#fleet-offline-error').hidden = true;
+  $('#fleet-offline-cmds').hidden = false;
+  $('#fleet-retry').hidden = true;
+}
+
+function clearFleetOffline() {
+  $('#fleet-offline').hidden = true;
+  $('#fleet-toolbar').hidden = false;
+  $('#node-grid').hidden = false;
+  $('#fleet-offline-title').textContent = '还没连上 hub';
+  $('#fleet-offline-text').textContent = '本机没有可用的 hub 连接。先确认 hub 正在运行、这台机器能进组网。';
+  $('#fleet-offline-cmds').hidden = false;
+  $('#fleet-retry').hidden = false;
+}
+
+function fleetVersionStats() {
+  // 版本漂移也要覆盖长期离线的机器：它们一上线仍会用旧 agent 接任务。
+  const nodes = (state.overview?.nodes || []).filter(n => n.agent_version);
+  const map = new Map();
+  for (const n of nodes) {
+    const v = String(n.agent_version).replace(/^v/i, '');
+    map.set(v, (map.get(v) || 0) + 1);
+  }
+  const rows = [...map.entries()].sort((a, b) => cmpVersion(b[0], a[0]) || b[1] - a[1]);
+  const latest = rows.length ? rows[0][0] : '';
+  const stale = rows.filter(([v]) => cmpVersion(v, latest) < 0);
+  return { rows, latest, stale, online: nodes.length, total: (state.overview?.nodes || []).length };
+}
+
+async function loadVersionCheck() {
+  try {
+    state.versionCheck = await api('GET', '/api/version/check');
+  } catch (e) {
+    state.versionCheck = { error: errorText(e) };
+  }
+  renderVersionIndicator();
+}
+
+function renderVersionIndicator() {
+  const box = $('#ver');
+  const dot = $('#ver-drift');
+  const text = $('#ver-text');
+  const cur = state.overview?.version || state.session?.version || state.versionCheck?.current || '';
+  if (text && cur) text.textContent = 'farm ' + cur;
+  if (!box || !dot) return;
+  const c = state.versionCheck;
+  const hasUpdate = !!(c && c.update_available);
+  dot.hidden = !hasUpdate;
+  box.classList.toggle('can-update', hasUpdate);
+  if (hasUpdate) {
+    dot.title = '有新版本 v' + c.latest + ' 可更新';
+    box.title = '当前 v' + cur + '，最新 v' + c.latest + '（点击查看 GitHub Release）';
+  } else if (c && c.error) {
+    box.title = '检查更新失败：' + c.error;
+  } else if (c) {
+    box.title = '当前已是最新版本 v' + cur;
+  } else {
+    box.title = '当前版本 v' + cur;
+  }
+}
+
+/* 舰队滚动更新：POST 起任务，GET 轮询进度；
+   面板重启后状态清零，但磁盘上的升级锁仍会挡住重复开跑。 */
+function fleetUpdateTarget() {
+  const vs = fleetVersionStats();
+  const ui = state.overview?.version || '';
+  if (!ui) return '';
+  if (!vs.latest) return ui;
+  return cmpVersion(ui, vs.latest) >= 0 ? ui : vs.latest;
+}
+
+// 只看在线设备：离线机版本旧不该让「更新舰队」一直亮着——
+// 面板本来就跳过离线，点了也只会空跑一轮。
+function staleOnlineCount() {
+  const ver = state.overview?.version || '';
+  if (!ver) return 0;
+  return (state.overview?.nodes || []).filter(n =>
+    nodeStatus(n).state === 'ok' && n.agent_version && cmpVersion(ver, n.agent_version) > 0).length;
+}
+
+function fleetUpdatePending() {
+  return staleOnlineCount() > 0;
+}
+
+function renderFleetUpdateButton() {
+  const btn = $('#fleet-update-btn');
+  if (!btn) return;
+  const st = state.fleetUpdate;
+  const running = !!st?.running;
+  btn.disabled = running || !fleetUpdatePending();
+  const label = $('#fleet-update-label');
+  if (label) label.textContent = running ? '更新中 ' + st.done + '/' + (st.total || '…') : '更新 farm';
+  btn.title = running
+    ? '正在滚动更新，完成后自动刷新'
+    : fleetUpdatePending() ? '把在线设备逐台滚到当前控制台版本' : '在线设备都已是当前版本';
+  const vbtn = $('#version-update-btn');
+  if (vbtn) {
+    vbtn.disabled = running || !fleetUpdatePending();
+    const hint = $('#version-update-hint');
+    if (hint) {
+      const stale = staleOnlineCount();
+      hint.textContent = running ? '正在更新中…' : stale ? stale + ' 台在线设备待更新' : '在线设备已全部一致';
+    }
+  }
+}
+
+function renderFleetUpdate(st) {
+  const bar = $('#fleet-update-bar');
+  if (!bar) return;
+  const results = st?.results || [];
+  // 结束态只在 10 分钟内展示，避免第二天打开还挂着上次的“更新完成”。
+  if (st && !st.running && st.finished_at && Date.now() - new Date(st.finished_at).getTime() > 10 * 60 * 1000) {
+    bar.hidden = true;
+    return;
+  }
+  if (!st || (!st.running && !results.length && !st.error)) {
+    bar.hidden = true;
+    return;
+  }
+  clearTimeout(state.fuHideTimer);
+  bar.hidden = false;
+  const failed = results.filter(r => r.status === 'failed').length;
+  const ok = results.filter(r => r.status === 'done').length;
+  bar.dataset.state = st.running ? 'run' : (failed || st.error ? 'failed' : 'done');
+  const pct = st.total ? Math.round((st.done / st.total) * 100) : (st.running ? 4 : 100);
+  $('#fu-fill').style.width = Math.max(st.running ? 4 : 0, Math.min(100, pct)) + '%';
+  if (st.running) {
+    $('#fu-title').textContent = '正在更新 farm 到 v' + st.target;
+    $('#fu-sub').textContent = st.total
+      ? st.done + '/' + st.total + ' 台完成' + (st.current ? ' · 正在处理 ' + st.current : '')
+      : '正在准备…';
+  } else if (st.error) {
+    $('#fu-title').textContent = '更新中断';
+    $('#fu-sub').textContent = st.error + (ok ? ' · 已完成 ' + ok + ' 台' : '');
+  } else {
+    $('#fu-title').textContent = '舰队更新完成';
+    const parts = [ok + ' 台已更新'];
+    if (failed) parts.push(failed + ' 台失败');
+    const rest = st.total ? st.total - st.done : 0;
+    if (rest > 0) parts.push(rest + ' 台未处理');
+    $('#fu-sub').textContent = parts.join(' · ');
+  }
+  if (!st.running) {
+    state.fuHideTimer = setTimeout(() => { bar.hidden = true; }, 12000);
+  }
+}
+
+async function loadFleetUpdate() {
+  try {
+    const wasRunning = !!state.fleetUpdate?.running;
+    const st = await api('GET', '/api/fleet/update');
+    state.fleetUpdate = st;
+    renderFleetUpdate(st);
+    renderFleetUpdateButton();
+    if (st.running) {
+      scheduleFleetUpdatePoll();
+    } else if (wasRunning) {
+      const bad = (st.results || []).filter(r => r.status === 'failed').length;
+      toast(bad ? '更新结束：' + bad + ' 台失败' : '舰队更新完成', bad ? 'err' : 'ok', 6000);
+      loadOverview();
+    }
+  } catch { /* 进度读不到不打断主轮询 */ }
+}
+
+function scheduleFleetUpdatePoll() {
+  clearTimeout(state.fuTimer);
+  state.fuTimer = setTimeout(loadFleetUpdate, 2500);
+}
+
+async function startFleetUpdate() {
+  const ver = fleetUpdateTarget();
+  if (!ver) return toast('读不到当前版本', 'err');
+  if (state.fleetUpdate?.running) return toast('已经有一个更新在跑', 'err');
+  const ok = await openConfirm({
+    title: '更新全部设备到 v' + ver,
+    sub: '在线且版本落后的设备逐台滚动，其余自动跳过。',
+    items: [
+      '每台短暂断线约 10 秒，期间任务转排队，不丢任务',
+      '一台失败就停，后面的设备保持原样',
+      '按设备 ID 顺序逐台滚动；离线设备不碰，回连后再更新',
+    ],
+    confirmLabel: '开始更新',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const st = await api('POST', '/api/fleet/update', {});
+    state.fleetUpdate = st;
+    renderFleetUpdate(st);
+    renderFleetUpdateButton();
+    $('#version-dialog').close();
+    scheduleFleetUpdatePoll();
+    toast('已开始滚动更新，进度显示在概览顶部', 'ok', 5000);
+  } catch (e) {
+    toast(e.message, 'err', 6000);
+  }
+}
+
+function openVersionDialog() {
+  const vs = fleetVersionStats();
+  const list = $('#version-list');
+  if (!list) return;
+  if (!vs.rows.length) {
+    list.replaceChildren(el('p', { class: 'hint', text: '还没有在线 agent 上报版本。' }));
+  } else {
+    list.replaceChildren(...vs.rows.map(([v, n]) => el('div', { class: 'version-row' },
+      el('div', {}, el('b', { text: 'v' + v }), el('br'), el('span', { text: n + ' 台设备' })),
+      el('span', { class: 'badge ' + (v === vs.latest ? 'ok' : 'warn'), text: v === vs.latest ? '主流版本' : '落后 ' + n + ' 台' }))));
+  }
+  const target = fleetUpdateTarget() || '<版本>';
+  const cmd = 'farm update --target ' + target + ' --max 1';
+  $('#version-update-cmd').textContent = cmd;
+  const tEl = $('#version-target');
+  if (tEl) tEl.textContent = target === '<版本>' ? target : 'v' + target;
+  renderFleetUpdateButton();
+  $('#version-dialog').showModal();
+}
+
+function renderHero() {
+  const ov = state.overview;
+  if (!ov) return;
+  const online = ov.nodes.filter(n => nodeStatus(n).state === 'ok').length;
+  const pending = ov.nodes.filter(n => nodeStatus(n).state === 'pending').length;
+  const running = ov.nodes.reduce((s, n) => s + (n.active_jobs || 0), 0);
+  const queued = ov.nodes.reduce((s, n) => s + (n.queued_jobs || 0), 0);
+  const hub = (ov.hubs || []).find(h => h.ok) || (ov.hubs || [])[0] || null;
+  const latency = hub && hub.ok ? hub.latency_ms : null;
+
+  $('#hero-online').textContent = online;
+  $('#hero-total').textContent = ov.nodes.length;
+  $('#hero-running').textContent = running;
+  $('#hero-queued').textContent = queued;
+  const runNote = $('#hero-run-note');
+  if (runNote) runNote.textContent = `${ov.nodes.length} 台设备汇总`;
+
+  const latencyEl = $('#hero-latency');
+  latencyEl.textContent = latency === null ? '—' : latency + ' ms';
+  latencyEl.dataset.tone = latency !== null && latency > 300 ? 'warn' : '';
+  const latencyNote = $('#hero-latency-note');
+  if (latencyNote) latencyNote.textContent = hub && hub.hub ? hub.hub.replace('https://', '') : (hub?.ok ? '已连接' : 'Hub 未连接');
+
+  const jobs = state.metrics?.jobs || {};
+  const failed = jobs.failed || 0;
+  const unknown = jobs.unknown || 0;
+  const anomaly = failed + unknown;
+  const anomalyEl = $('#hero-anomaly');
+  if (!state.metrics) {
+    anomalyEl.textContent = '—';
+    anomalyEl.dataset.tone = '';
+    $('#hero-anomaly-note').textContent = '正在读取…';
+  } else {
+    anomalyEl.textContent = fmtCount(anomaly);
+    anomalyEl.dataset.tone = unknown > 0 ? 'warn' : failed > 0 ? 'err' : '';
+    $('#hero-anomaly-note').textContent = anomaly
+      ? `${unknown} 未知 · ${failed} 失败`
+      : '没有异常任务';
+  }
+  $('#hero-anomaly-card').classList.toggle('is-clear', !!state.metrics && anomaly === 0);
+
+  const vs = fleetVersionStats();
+  const versionEl = $('#hero-version');
+  if (versionEl) {
+    if (vs.rows.length) {
+      versionEl.textContent = 'v' + vs.latest + ' (' + (vs.rows.find(([v]) => v === vs.latest)?.[1] || 0) + ')';
+      const staleTotal = vs.stale.reduce((s, [, n]) => s + n, 0);
+      const staleOffline = Math.max(0, staleTotal - staleOnlineCount());
+      const note = vs.stale.length
+        ? `${staleTotal} 台旧版 (${vs.stale.map(([v]) => v).join(', ')})` + (staleOffline ? `，${staleOffline} 台离线` : '')
+        : '全部设备版本一致';
+      $('#hero-version-note').textContent = note;
+      $('#hero-version-note').title = note;
+    } else {
+      versionEl.textContent = '—';
+      $('#hero-version-note').textContent = '暂无 agent 版本';
+    }
+  }
+  renderVersionIndicator();
+
+  const stale = ov.nodes.filter(n => n.stale).length;
+  const offline = ov.nodes.length - online - pending;
+  let sub = `${online} 台在线 · ${ov.nodes.length} 台在册`;
+  if (pending > 0) {
+    const pendingNames = ov.nodes.filter(n => nodeStatus(n).state === 'pending').map(n => n.alias || n.node_id);
+    sub += ` · ${pending} 台待接入` + (pendingNames.length <= 3 ? ` (${pendingNames.join('、')})` : '');
+  }
+  if (offline > 0) {
+    const off = ov.nodes.filter(n => {
+      const st = nodeStatus(n).state;
+      return st !== 'ok' && st !== 'pending';
+    }).map(n => n.alias || n.node_id);
+    sub += ` · ${offline} 台离线` + (off.length <= 3 ? ` (${off.join('、')})` : '');
+  }
+  if (stale > 0) sub += ` · ${stale} 台心跳过期`;
+  $('#hero-sub').textContent = sub;
+
+  const badge = $('#hero-badge');
+  const anyHubOk = (ov.hubs || []).some(h => h.ok);
+  const stateName = anyHubOk ? (offline > 0 || pending > 0 ? 'warn' : 'ok') : 'err';
+  const label = anyHubOk
+    ? (offline > 0 ? '部分离线' : pending > 0 ? '有待接入' : '运行正常')
+    : 'Hub 未连接';
+  badge.dataset.state = stateName;
+  badge.replaceChildren(el('i'), el('span', { text: label }));
+
+  $('#nav-online').textContent = online + '/' + ov.nodes.length;
+  const dot = $('#nav-hub-dot');
+  if (dot) dot.dataset.state = anyHubOk ? 'ok' : 'err';
+
+  const navBadge = $('#nav-jobs-badge');
+  if (navBadge) {
+    const count = unknown || failed;
+    navBadge.hidden = !count;
+    navBadge.textContent = count ? String(count) : '';
+    navBadge.dataset.kind = unknown ? 'warn' : 'err';
+    navBadge.title = unknown ? `${unknown} 条未知任务、${failed} 条失败任务，点击查看异常` : `${failed} 条失败任务，点击查看`;
+  }
+}
+
+function renderHubMini() {
+  const ov = state.overview;
+  if (!ov) return;
+  const mini = $('#hub-mini');
+  const rows = (ov.hubs || []).map(h => {
+    const host = (h.hub || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    const name = host.split(':')[0] || host;
+    const m = /(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(h.hub || '');
+    const short = m ? '10.144.0.' + m[4] : name;
+    return el('div', { class: 'hub-mini-row' + (h.ok ? '' : ' down') },
+      el('span', { class: 'dot', dataset: { state: h.ok ? 'ok' : 'err' } }),
+      el('span', { class: 'lbl', text: 'Hub ' + short, title: h.hub || '' }),
+      el('span', { class: 'ms', text: h.ok ? h.latency_ms + 'ms' : '挂' }));
+  });
+  mini.replaceChildren(...rows);
+}
+
+function nodeMatchesFilter(n) {
+  const st = nodeStatus(n).state;
+  if (state.fleetFilter === 'online' && st !== 'ok') return false;
+  if (state.fleetFilter === 'pending' && st !== 'pending') return false;
+  if (state.fleetFilter === 'offline' && (st === 'ok' || st === 'pending')) return false;
+  if (state.fleetFilter === 'pool' && !(n.pools || []).length) return false;
+  if (!state.q) return true;
+  const hay = ((n.alias || '') + ' ' + n.node_id + ' ' + (n.hostname || '') + ' ' + (n.pools || []).join(' ')).toLowerCase();
+  return hay.includes(state.q.toLowerCase());
+}
+
+function renderFleet() {
+  const ov = state.overview;
+  if (!ov) return;
+  renderFleetUpdateButton();
+  const nodes = ov.nodes.slice()
+    .sort((a, b) => {
+      const rank = (n) => { const st = nodeStatus(n).state; return st === 'ok' ? 0 : st === 'pending' ? 1 : 2; };
+      return rank(a) - rank(b) || a.node_id.localeCompare(b.node_id);
+    })
+    .filter(nodeMatchesFilter);
+
+  const online = ov.nodes.filter(n => nodeStatus(n).state === 'ok').length;
+  const warnNote = $('#fleet-warn-note');
+  if (warnNote) {
+    const vs = fleetVersionStats();
+    const warnNodes = ov.nodes.filter(n => nodeWarn(n, vs.latest));
+    warnNote.hidden = warnNodes.length === 0;
+    if (warnNodes.length) {
+      const names = warnNodes.map(n => n.alias || n.node_id);
+      const shown = names.slice(0, 4).join('、') + (names.length > 4 ? ' 等' : '');
+      const sig = warnNodes.map(n => n.node_id + ':' + (n.alias || '')).join(',');
+      if (warnNote.dataset.sig !== sig) {
+        warnNote.dataset.sig = sig;
+        warnNote.title = names.join('、');
+        warnNote.replaceChildren(
+          el('span', { class: 'fleet-warn-icon' }, icon('alert')),
+          el('div', { class: 'fleet-warn-copy' },
+            el('div', { class: 'fleet-warn-title' },
+              el('b', { text: `${warnNodes.length} 台设备需关注` }),
+              el('span', { text: '磁盘低于 15 GB 或 agent 版本落后' })),
+            el('div', { class: 'fleet-warn-list', text: shown })));
+      }
+    }
+  }
+  const meta = $('#fleet-meta');
+  if (meta) {
+    const filtered = nodes.length !== ov.nodes.length;
+    meta.textContent = filtered ? `显示 ${nodes.length} / ${ov.nodes.length} 台` : '';
+  }
+
+  const grid = $('#node-grid');
+  if (!nodes.length) {
+    grid.replaceChildren(el('div', { class: 'note' },
+      el('div', { class: 'note-title', text: '没有匹配的设备' }),
+      el('p', { text: state.q ? '换个关键词试试。' : '检查本机 hub 连接，或用右上角「添加设备」登记一台。' })));
+    return;
+  }
+
+  const cards = $$('.node-card', grid);
+  const byId = new Map(cards.map(c => [c.dataset.nodeId, c]));
+  const sameSet = cards.length === nodes.length && nodes.every(n => byId.has(n.node_id));
+  if (sameSet) {
+    nodes.forEach((n, i) => {
+      const card = byId.get(n.node_id);
+      updateNodeCard(card, n);
+      const at = grid.children[i];
+      if (at !== card) grid.insertBefore(card, at || null);
+    });
+    return;
+  }
+
+  const animate = !state.fleetAnimated;
+  state.fleetAnimated = true;
+  grid.replaceChildren(...nodes.map((n, idx) => nodeCard(n, idx, animate)));
+}
+
+function nodeBadge(n) {
+  if (n.admin_state === 'DISABLED') return { cls: 'err', text: '已停用', tip: '调度已停用：不接任何新任务。' };
+  if (n.admin_state === 'DRAINING') return { cls: 'warn', text: '暂停接单', tip: '暂停接单：不接新任务，正在跑的任务继续。' };
+  const st = nodeStatus(n);
+  if (st.state === 'pending') return { cls: 'info', text: '待接入', tip: statusTip(st) };
+  if (st.state === 'err' && n.stale) return { cls: 'warn', text: '心跳过期', tip: statusTip(st) };
+  if (st.state !== 'ok') {
+    const off = fmtOfflineFor(n.last_seen_at);
+    return { cls: 'mute', text: off || '离线', tip: statusTip(st) };
+  }
+  return { cls: 'ok', text: '在线', tip: statusTip(st) };
+}
+
+function nodeWarnReasons(n, latestVersion) {
+  const reasons = [];
+  if (n.conn_status !== 'ONLINE') return reasons;
+  if (n.disk_avail_mb > 0 && n.disk_avail_mb < 15 * 1024) reasons.push('磁盘剩余不足 15 GB');
+  if (latestVersion && n.agent_version && cmpVersion(n.agent_version, latestVersion) < 0) {
+    reasons.push('agent 版本落后 v' + latestVersion);
+  }
+  return reasons;
+}
+
+function nodeWarn(n, latestVersion) {
+  return nodeWarnReasons(n, latestVersion).length > 0;
+}
+
+function nodeChipSignature(n, latestVersion) {
+  return JSON.stringify([
+    Math.round(n.disk_avail_mb || 0),
+    n.active_jobs || 0,
+    n.max_slots || 0,
+    n.queued_jobs || 0,
+    n.pools || [],
+    fleetPools().join(','),
+    n.metered ? 1 : 0,
+    latestVersion && n.agent_version ? (cmpVersion(n.agent_version, latestVersion) < 0 ? n.agent_version : '') : '',
+    n.dispatch_strength || '',
+    n.effective_weight || n.weight || 1,
+    n.pending_since || '',
+  ]);
+}
+
+function updateNodeCard(card, n) {
+  const st = nodeStatus(n);
+  const vs = fleetVersionStats();
+  const cpu = Math.max(0, Math.min(100, n.cpu_pct || 0));
+  const ramUsed = n.ram_total_mb ? Math.max(0, 100 - (n.ram_avail_mb / n.ram_total_mb) * 100) : 0;
+  const cpuCls = cpu > 85 ? 'err' : cpu > 60 ? 'warn' : '';
+  const ramCls = ramUsed > 85 ? 'err' : ramUsed > 70 ? 'warn' : '';
+  const offline = st.state !== 'ok';
+  const pending = st.state === 'pending';
+  const badge = nodeBadge(n);
+  const warnReasons = nodeWarnReasons(n, vs.latest);
+
+  card.dataset.warn = String(warnReasons.length > 0);
+  card.classList.toggle('offline', offline && !pending);
+  card.classList.toggle('pending', pending);
+  const warnFlag = $('.node-warn', card);
+  if (warnFlag) {
+    warnFlag.hidden = warnReasons.length === 0;
+    warnFlag.title = warnReasons.join('；');
+    warnFlag.setAttribute('aria-label', warnReasons.length ? '需关注：' + warnReasons.join('；') : '');
+  }
+  card.dataset.tip = warnReasons.length
+    ? statusTip(st) + ' 需关注：' + warnReasons.join('；') + '；点击打开设备设置'
+    : statusTip(st) + '；点击打开设备设置';
+  card.setAttribute('aria-label', `打开 ${n.alias || n.node_id} 的设备设置`);
+  card.style.setProperty('--i', '');
+
+  const orb = $('.node-orb', card);
+  if (orb) orb.dataset.state = st.state;
+  const alias = $('.node-alias', card);
+  if (alias) alias.textContent = n.alias || n.node_id;
+  const idEl = $('.node-id', card);
+  if (idEl) idEl.textContent = n.node_id;
+  const badgeEl = $('.node-badge', card);
+  if (badgeEl) {
+    badgeEl.className = 'badge ' + badge.cls + ' node-badge';
+    badgeEl.textContent = badge.text;
+    badgeEl.title = badge.tip;
+  }
+  const meta = $('.node-meta', card);
+  if (meta) {
+    if (pending) {
+      meta.replaceChildren(
+        el('span', { text: '已登记 · 还没安装' }),
+        el('span', { class: 'sep', text: '·' }),
+        el('span', { text: vipLabel(n.vip) }),
+        el('span', { class: 'sep', text: '·' }),
+        el('span', { text: fmtRelative(n.pending_since) }));
+    } else {
+      meta.replaceChildren(
+        el('span', { text: osLabel(n.os) }),
+        el('span', { class: 'sep', text: '·' }),
+        el('span', { text: vipLabel(n.vip) }),
+        n.hostname ? el('span', { class: 'sep', text: '·' }) : null,
+        n.hostname ? el('span', { text: n.hostname, title: n.hostname }) : null);
+    }
+  }
+  const meters = $$('.meter', card);
+  if (meters[0]) {
+    meters[0].dataset.offline = String(offline);
+    const fill = $('.meter-fill', meters[0]);
+    fill.className = 'meter-fill ' + (offline ? '' : cpuCls);
+    fill.style.width = offline ? '0%' : cpu.toFixed(1) + '%';
+    $('.meter-val', meters[0]).textContent = offline ? '—' : cpu.toFixed(0) + '%';
+  }
+  if (meters[1]) {
+    meters[1].dataset.offline = String(offline);
+    const fill = $('.meter-fill', meters[1]);
+    fill.className = 'meter-fill ' + (offline ? '' : ramCls);
+    fill.style.width = offline ? '0%' : ramUsed.toFixed(1) + '%';
+    $('.meter-val', meters[1]).textContent = offline ? '—' : '剩 ' + fmtGB(n.ram_avail_mb);
+  }
+
+  const chips = $('.node-foot', card);
+  const sig = nodeChipSignature(n, vs.latest);
+  if (chips && chips.dataset.sig !== sig) {
+    chips.dataset.sig = sig;
+    if (pending) {
+      chips.replaceChildren(
+        chip('已登记 ' + fmtRelative(n.pending_since), '设备身份已登记，安装包还没在这台机器上安装。'),
+        chip('12 小时未接入自动回收', '超过 12 小时还没接入会被自动从配置删除；连上过一次的离线设备不受影响。', 'warn'));
+      return;
+    }
+    const diskWarn = n.disk_avail_mb > 0 && n.disk_avail_mb < 15 * 1024;
+    const items = [
+      chip('磁盘 ' + fmtGB(n.disk_avail_mb),
+        diskWarn ? '磁盘剩余不足 15 GB，任务产物可能写满；先清理这台机器。' : '剩余磁盘空间：任务产物写到受管目录，空间不足会先在这里体现。',
+        diskWarn ? 'warn' : ''),
+    ];
+    if (n.max_slots) items.push(chip('任务 ' + (n.active_jobs || 0) + '/' + n.max_slots,
+      '正在运行的任务数 / 同时上限；满了以后新任务排队。'));
+    if (n.queued_jobs > 0) items.push(chip('排队 ' + n.queued_jobs, '已经分到这台设备、等待空闲任务数的任务。'));
+    const pools = n.pools || [];
+    if (hasAllPools(n)) {
+      items.push(chip('全部任务池', '已加入全部任务池：' + pools.join('、'), 'on'));
+    } else if (pools.length) {
+      const names = pools.length > 3
+        ? pools.slice(0, 3).join('·') + ' +' + (pools.length - 3)
+        : pools.join('·');
+      items.push(chip('池 ' + names, pools.map(poolTip).join(' '), 'on'));
+    }
+    if (n.metered) items.push(chip('手机流量', '这台设备走手机流量，不自动接任务；派大文件前先算流量。', 'warn'));
+    if (n.dispatch_strength) {
+      const eq = n.dispatch_strength === 'default' && n.effective_weight ? '·' + n.effective_weight : '';
+      const tip = n.dispatch_strength === 'low'
+        ? '任务派发强度低：池任务少分到这台设备。'
+        : n.dispatch_strength === 'high'
+          ? '任务派发强度高：这台机器性能好，池任务会多分到这里。'
+          : '任务派发强度默认：按设备性能自动调整' + (n.effective_weight ? '（当前权重 ' + n.effective_weight + '）' : '') + '。';
+      items.push(chip('派发 ' + (STRENGTH_LABEL[n.dispatch_strength] || n.dispatch_strength) + eq, tip));
+    } else if (n.weight > 1) {
+      items.push(chip('权重' + n.weight, '任务权重 ' + n.weight + '：越高分到的池任务越多。'));
+    }
+    if (n.agent_version && vs.latest && cmpVersion(n.agent_version, vs.latest) < 0) {
+      items.push(chip('v' + n.agent_version, 'agent 版本落后于舰队主流 ' + vs.latest + '，建议执行 farm update。', 'warn'));
+    }
+    chips.replaceChildren(...items);
+  }
+}
+
+function nodeCard(n, idx, animate) {
+  const card = el('button', {
+    class: 'node-card' + (animate ? ' animate' : ''),
+    type: 'button',
+    style: animate ? '--i:' + Math.min(idx, 14) : null,
+    'data-node-id': n.node_id,
+    onclick: () => openNodeEditor(n.node_id),
+  },
+    el('div', { class: 'node-top' },
+      el('span', { class: 'node-orb' }),
+      el('div', { class: 'node-identity' },
+        el('div', { class: 'node-alias' }),
+        el('div', { class: 'node-id' })),
+      el('span', { class: 'node-warn', hidden: true }, icon('alert')),
+      el('span', { class: 'badge node-badge' })),
+    el('div', { class: 'node-meta' }),
+    el('div', { class: 'node-meters' },
+      el('div', { class: 'meter' },
+        el('span', { class: 'meter-label', text: 'CPU' }),
+        el('span', { class: 'meter-track' }, el('i', { class: 'meter-fill' })),
+        el('span', { class: 'meter-val' })),
+      el('div', { class: 'meter' },
+        el('span', { class: 'meter-label', text: '内存' }),
+        el('span', { class: 'meter-track' }, el('i', { class: 'meter-fill' })),
+        el('span', { class: 'meter-val' }))),
+    el('div', { class: 'node-foot' }),
+    el('span', { class: 'node-arrow', 'aria-hidden': 'true' }, icon('chevron')));
+  updateNodeCard(card, n);
+  // 首屏卡片保留入场动画的延迟；轮询更新时不会再重置。
+  if (animate) card.style.setProperty('--i', String(Math.min(idx, 14)));
+  return card;
+}
+
+function renderDispatch() {
+  const d = state.overview?.dispatch;
+  const btn = $('#dispatch-toggle');
+  const label = $('#dispatch-label');
+  if (!btn || !label) return;
+  const st = d?.state || 'unknown';
+  const n = (d?.queued || 0) + (d?.running || 0);
+  if (st === 'on') {
+    label.textContent = '分摊：开';
+    btn.title = '点击关闭：不再接新的池任务，存量池任务跑完后自动关闭';
+  } else if (st === 'draining') {
+    label.textContent = '关闭中 · 剩 ' + n;
+    btn.title = '正在等存量池任务跑完；跑完自动关闭，定点任务不受影响';
+  } else if (st === 'off') {
+    label.textContent = '分摊：关';
+    btn.title = '点击开启任务分摊';
+  } else {
+    label.textContent = '分摊：—';
+    btn.title = '读不到分摊状态';
+  }
+  btn.dataset.state = st;
+  btn.disabled = state.readOnly || st === 'draining' || st === 'unknown';
+}
+
+/* ------------------------------------------------------------------ 设备设置 */
+
+function findNode(id) {
+  return (state.overview?.nodes || []).find(n => n.node_id === id);
+}
+
+function adminStateLabel(s) {
+  if (s === 'DRAINING') return '暂停接单';
+  if (s === 'DISABLED') return '已停用';
+  return '正常接单';
+}
+
+function renderPoolPicker() {
+  const picker = $('#nd-pool-picker');
+  const input = $('#nd-pools');
+  if (!picker || !input) return;
+  const selected = new Set(splitList(input.value, ','));
+  const known = fleetPools();
+  const extra = [...selected].filter(p => !known.includes(p));
+  picker.replaceChildren(...[...known, ...extra].map(p => {
+    const btn = el('button', {
+      type: 'button',
+      class: 'pool-chip' + (selected.has(p) ? ' on' : ''),
+      'aria-pressed': String(selected.has(p)),
+      'data-tip': poolTip(p),
+    },
+      el('span', { text: p }),
+      el('span', { class: 'pool-chip-desc', text: poolLabel(p) }));
+    btn.addEventListener('click', () => {
+      const next = new Set(splitList(input.value, ','));
+      if (next.has(p)) next.delete(p); else next.add(p);
+      input.value = [...next].join(', ');
+      renderPoolPicker();
+    });
+    return btn;
+  }));
+}
+
+function setEditorPools(pools) {
+  const input = $('#nd-pools');
+  if (!input) return;
+  input.value = [...new Set(pools)].join(', ');
+  renderPoolPicker();
+}
+
+const STRENGTH_LABEL = { low: '低', default: '默认', high: '高' };
+
+function setNodeStrength(value) {
+  if (!STRENGTH_LABEL[value]) value = 'default';
+  state.editStrength = value;
+  $$('#nd-strength button').forEach(b => {
+    b.setAttribute('aria-selected', String(b.dataset.strength === value));
+  });
+  const hint = $('#nd-strength-hint');
+  if (!hint) return;
+  const n = findNode(state.editNode);
+  if (value === 'default') {
+    const eff = n && n.dispatch_strength === 'default' && n.effective_weight ? n.effective_weight : 0;
+    hint.textContent = eff > 0
+      ? `默认 = 按设备性能自动调整任务派发强度（当前自动权重 ${eff}）；不了解这个设置就选默认。`
+      : '默认 = 按设备性能自动调整任务派发强度；不了解这个设置就选默认。';
+  } else if (value === 'high') {
+    hint.textContent = '高 = 这台机器性能好，会多派任务。';
+  } else {
+    hint.textContent = '低 = 少派任务。';
+  }
+}
+
+function openNodeEditor(id) {
+  const n = findNode(id);
+  if (!n) return toast('找不到设备 ' + id, 'err', 5000);
+  state.editNode = id;
+  const st = nodeStatus(n);
+  state.editStrength = n.dispatch_strength || 'default';
+
+  $('#nd-title').textContent = n.alias || n.node_id;
+  $('#nd-sub').textContent = `${n.node_id} · ${osLabel(n.os)} · ${vipLabel(n.vip)}`;
+  $('#nd-orb').dataset.state = st.state;
+
+  const slots = n.max_slots
+    ? `${n.active_jobs || 0} / ${n.max_slots}`
+    : `${n.active_jobs || 0}`;
+  $('#nd-info').replaceChildren(
+    el('div', { class: 'summary-cell' }, el('span', { text: '状态' }), el('b', { text: st.text + (n.stale ? ' · 心跳过期' : '') })),
+    el('div', { class: 'summary-cell' }, el('span', { text: '运行任务' }), el('b', { text: slots + (n.queued_jobs ? ' · 排队 ' + n.queued_jobs : '') })),
+    el('div', { class: 'summary-cell' }, el('span', { text: '磁盘剩余' }), el('b', { text: fmtGB(n.disk_avail_mb) })),
+    el('div', { class: 'summary-cell' }, el('span', { text: 'Agent' }), el('b', { text: n.agent_version || '—' })));
+
+  $('#nd-alias').value = n.alias || '';
+  $('#nd-pools').value = (n.pools || []).join(', ');
+  renderPoolPicker();
+  $('#nd-slots').value = n.max_slots || '';
+  setNodeStrength(state.editStrength);
+  $('#nd-overflow').value = typeof n.allow_overflow === 'boolean' ? String(n.allow_overflow) : '';
+  $('#nd-metered').value = typeof n.metered === 'boolean' ? String(n.metered) : '';
+  $('#nd-note').value = n.note || '';
+  $('#nd-dirs').value = (n.allowed_dirs || []).join('; ');
+  const advanced = $('#node-dialog .advanced');
+  if (advanced) advanced.open = false;
+
+  $('#nd-actions').replaceChildren(...nodeActionButtons(n));
+  const dlg = $('#node-dialog');
+  if (!dlg.open) dlg.showModal();
+  setTimeout(() => $('#nd-alias').focus(), 40);
+}
+
+function nodeActionButtons(n) {
+  if (state.readOnly) {
+    return [el('span', { class: 'hint', text: '当前没有设备操作权限。' })];
+  }
+  const out = [];
+  if (n.admin_state === 'ENABLED' || !n.admin_state) {
+    out.push(nodeActionButton(n.node_id, 'drain', '暂停接单', '已暂停接单'));
+    out.push(nodeActionButton(n.node_id, 'disable', '停用', '已停用'));
+  } else if (n.admin_state === 'DRAINING') {
+    out.push(nodeActionButton(n.node_id, 'undrain', '恢复接单', '已恢复接单'));
+    out.push(nodeActionButton(n.node_id, 'disable', '停用', '已停用'));
+  } else {
+    out.push(nodeActionButton(n.node_id, 'enable', '启用', '已启用'));
+  }
+  const primaryOS = n.os === 'linux' ? 'linux' : 'windows';
+  out.push(...kitActions(n.node_id, primaryOS, false));
+  out.push(el('button', {
+    class: 'btn sm', type: 'button',
+    onclick: () => rotateNodeToken(n.node_id),
+  }, icon('key'), '更换令牌'));
+  out.push(el('button', {
+    class: 'btn sm danger', type: 'button',
+    onclick: () => deleteNode(n.node_id),
+  }, icon('trash'), '删除设备'));
+  return out;
+}
+
+async function saveNodeEditor(ev) {
+  ev.preventDefault();
+  const id = state.editNode;
+  if (!id) return;
+  const body = {
+    alias: $('#nd-alias').value.trim(),
+    pools: [...new Set(splitList($('#nd-pools').value, ','))],
+    dispatch_strength: state.editStrength,
+  };
+  const slots = $('#nd-slots').value.trim();
+  if (slots) {
+    const n = Number(slots);
+    if (!Number.isInteger(n) || n < 1) return toast('任务数必须是正整数', 'err');
+    body.max_slots = n;
+  }
+  if ($('#nd-overflow').value !== '') body.allow_overflow = $('#nd-overflow').value === 'true';
+  if ($('#nd-metered').value !== '') body.metered = $('#nd-metered').value === 'true';
+  const note = $('#nd-note').value.trim();
+  if (note) body.note = note;
+  const dirs = splitList($('#nd-dirs').value, ';');
+  if (dirs.length) body.allowed_dirs = dirs;
+
+  const btn = $('#nd-save');
+  btn.disabled = true;
+  try {
+    await api('POST', `/api/node/${encodeURIComponent(id)}`, body);
+    $('#node-dialog').close();
+    toast(`${id} 配置已更新`, 'ok');
+    await loadOverview();
+  } catch (e) {
+    toast(e.message, 'err', 5000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function splitList(s, sep) {
+  return String(s || '').split(sep).map(x => x.trim()).filter(Boolean);
+}
+
+function nodeActionButton(id, action, label, doneText) {
+  return el('button', {
+    class: 'btn sm' + (action === 'disable' ? ' danger' : ''), type: 'button',
+    onclick: async () => {
+      if (state.readOnly) return toast('当前没有执行权限', 'err');
+      if (action === 'drain') {
+        const ok = await openConfirm({
+          title: '暂停接单', sub: id,
+          text: '这台设备会停止领取任何新任务，正在跑的任务继续跑完。',
+          items: ['池任务不会再分到这台设备', '定点 --node 任务也会被拒绝', '随时可以在设备设置里恢复接单'],
+          confirmLabel: '暂停接单',
+        });
+        if (!ok) return;
+      }
+      if (action === 'disable') {
+        const ok = await openConfirm({
+          title: '停用设备', sub: id,
+          text: '停用后，即使任务点名这台设备也不会派发。',
+          items: ['调度完全停止，正在跑的任务继续', '设备仍保持连接，可随时启用', '不会删除设备或令牌'],
+          confirmLabel: '停用', danger: true,
+        });
+        if (!ok) return;
+      }
+      try {
+        await api('POST', `/api/node/${encodeURIComponent(id)}/${action}`);
+        toast(`${id} ${doneText}`, 'ok');
+        await loadOverview();
+        if (findNode(id)) openNodeEditor(id); else $('#node-dialog').close();
+      } catch (e) {
+        toast(errorText(e), 'err', 5000);
+      }
+    },
+  }, label);
+}
+
+async function deleteNode(id) {
+  const n = findNode(id);
+  if (!n) return toast('找不到设备 ' + id, 'err', 5000);
+  const ok = await openConfirm({
+    title: '删除设备 ' + id,
+    sub: (n.alias || '未命名') + ' · ' + vipLabel(n.vip),
+    text: '这个操作不能撤销。删除后：',
+    items: [
+      '该设备的令牌立即失效，机器上的 agent 重连会被拒绝',
+      '机器上已安装的 farm agent 需要手动卸载',
+      '历史任务与操作记录保留，不会跟着消失',
+      'VIP 会释放，可以分配给新设备',
+    ],
+    requireText: id,
+    inputLabel: '输入设备 ID「' + id + '」确认',
+    confirmLabel: '永久删除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api('DELETE', '/api/node/' + encodeURIComponent(id));
+    toast(id + ' 已从配置删除', 'ok', 4000);
+    $('#node-dialog').close();
+    await loadOverview();
+  } catch (e) {
+    toast(errorText(e), 'err', 6000);
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制', 'ok');
+    return;
+  } catch { /* 非安全上下文或权限拒绝，走旧接口 */ }
+  const ta = el('textarea', { class: 'copy-fallback', 'aria-hidden': 'true' });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    toast('已复制', 'ok');
+  } catch {
+    toast('复制失败，请手动选择文本', 'err');
+  } finally {
+    ta.remove();
+  }
+}
+
+function showRotatedToken(id, token) {
+  const box = $('#d-token');
+  box.hidden = false;
+  box.replaceChildren(
+    el('div', { class: 'token-reveal-head' }, icon('key'), el('span', { text: '新令牌（只显示一次）' })),
+    el('div', { class: 'token-row' },
+      el('code', { text: token }),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => copyText(token) }, icon('copy'), '复制')),
+    el('p', { text: '旧令牌已立即失效。把这台机器上的 agent 用新安装包重装后，它才会重新上线。' }));
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+function showRotatedTokenUnavailable(id) {
+  const box = $('#d-token');
+  const cmd = `farm token rotate --node ${id}`;
+  box.hidden = false;
+  box.replaceChildren(
+    el('div', { class: 'token-reveal-head' }, icon('alert'), el('span', { text: '令牌已轮换，但接口没有回传明文' })),
+    el('p', { text: '面板不会把设备令牌发到浏览器。请在命令行执行下面的命令重新生成并显示新令牌：' }),
+    el('div', { class: 'token-row' },
+      el('code', { text: cmd }),
+      el('button', { class: 'btn sm', type: 'button', onclick: () => copyText(cmd) }, icon('copy'), '复制命令')),
+    el('p', { text: '拿到新令牌后，那台机器必须用新安装包重装 agent，旧令牌已经失效。' }));
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+async function rotateNodeToken(id) {
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  const ok = await openConfirm({
+    title: '轮换节点令牌', sub: id,
+    text: '这是不可逆的高危操作，令牌一旦轮换，旧令牌立即失效。',
+    items: [
+      '这台设备会立刻从舰队失联，直到用新安装包重装 agent',
+      '正在跑的任务可能中断，结果可能不完整',
+      '旧令牌无法恢复，只能重新生成',
+    ],
+    requireText: id,
+    inputLabel: `输入设备 ID「${id}」确认轮换`,
+    confirmLabel: '轮换令牌',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const r = await api('POST', `/api/node/${encodeURIComponent(id)}`, { rotate_token: true });
+    const token = r && typeof r.token === 'string' ? r.token : '';
+    $('#node-dialog').close();
+    closeWatch();
+    $('#drawer').hidden = false;
+    $('#scrim').hidden = false;
+    $('#d-title').textContent = id;
+    $('#d-sub').textContent = '设备令牌';
+    $('#d-kv').replaceChildren();
+    $('#d-output-head').hidden = true;
+    $('#d-out').hidden = true;
+    $('#d-out').textContent = '';
+    $('#d-callout').hidden = true;
+    $('#d-callout').replaceChildren();
+    $('#d-actions').replaceChildren();
+    if (token) showRotatedToken(id, token);
+    else showRotatedTokenUnavailable(id);
+    toast('令牌已轮换，旧令牌立即失效', 'ok', 5000);
+    await loadOverview();
+  } catch (e) {
+    toast(errorText(e), 'err', 6000);
+  }
+}
+
+/* ------------------------------------------------------------------ 添加设备 */
+
+const ADD_NODE_OS = {
+  windows: { label: 'Windows', slots: 2, dir: 'D:\\farm-work' },
+  linux: { label: 'Linux', slots: 1, dir: '/var/lib/farm/work' },
+};
+
+function setAddNodeError(msg) {
+  const box = $('#an-error');
+  box.hidden = !msg;
+  box.textContent = msg || '';
+}
+
+function setAddNodeStep(step) {
+  state.addNode.step = step;
+  $$('.wizard-step').forEach(s => { s.hidden = Number(s.dataset.step) !== step; });
+  $$('#an-steps li').forEach(li => {
+    const n = Number(li.dataset.step);
+    li.classList.toggle('active', n === step);
+    li.classList.toggle('done', n < step);
+    if (n === step) li.setAttribute('aria-current', 'step');
+    else li.removeAttribute('aria-current');
+    const num = li.querySelector('span');
+    if (num) num.textContent = n < step ? '✓' : String(n);
+  });
+  $('#an-next').hidden = step === 2;
+  $('#an-cancel').textContent = step === 2 ? '关闭' : '取消';
+  $('#an-done').hidden = step !== 2;
+  $('#an-next').textContent = '登记并获取安装包';
+  if (step === 2) $('#an-done').focus();
+}
+
+function chooseAddNodeOS(osName) {
+  if (!ADD_NODE_OS[osName]) return;
+  const prev = ADD_NODE_OS[state.addNode.os];
+  const spec = ADD_NODE_OS[osName];
+  state.addNode.os = osName;
+  $$('#an-os button').forEach(b => {
+    b.setAttribute('aria-selected', String(b.dataset.os === osName));
+  });
+  const slots = $('#an-slots');
+  if (slots) {
+    const cur = slots.value.trim();
+    if (!cur || (prev && Number(cur) === prev.slots)) slots.value = String(spec.slots);
+  }
+  const dirs = $('#an-dirs');
+  if (dirs) {
+    const cur = dirs.value.trim();
+    if (!cur || (prev && cur === prev.dir)) dirs.value = spec.dir;
+  }
+  setAddNodeError('');
+}
+
+function chooseAddNodeStrength(strength) {
+  if (!STRENGTH_LABEL[strength]) return;
+  state.addNode.strength = strength;
+  $$('#an-strength button').forEach(b => {
+    b.setAttribute('aria-selected', String(b.dataset.strength === strength));
+  });
+  setAddNodeError('');
+}
+
+function resetAddNodeWizard() {
+  state.addNode = { step: 1, os: 'windows', strength: 'default', result: null };
+  $('#add-node-form').reset();
+  $('#an-vip').value = '';
+  $('#an-result-id').textContent = '—';
+  $('#an-result-alias').textContent = '—';
+  $('#an-result-vip').textContent = '—';
+  $('#an-result-os').textContent = '—';
+  $('#an-result-slots').textContent = '—';
+  $('#an-result-strength').textContent = '—';
+  $('#an-kits').replaceChildren();
+  $('#an-other-kit-link').replaceChildren();
+  $('#an-other-kit').hidden = true;
+  $('#an-done').hidden = true;
+  $('#an-next').disabled = false;
+  $('#an-next').hidden = false;
+  $('#an-cancel').textContent = '取消';
+  setAddNodeError('');
+  chooseAddNodeOS('windows');
+  chooseAddNodeStrength('default');
+  setAddNodeStep(1);
+}
+
+function openAddNodeWizard() {
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  resetAddNodeWizard();
+  $('#add-node-dialog').showModal();
+  $('#an-close').focus();
+}
+
+function renderAddNodeResult(r) {
+  const os = r.os === 'linux' ? 'linux' : 'windows';
+  const other = os === 'linux' ? 'windows' : 'linux';
+  $('#an-result-id').textContent = r.id || '—';
+  $('#an-result-alias').textContent = r.alias || $('#an-alias').value.trim() || '—';
+  $('#an-result-vip').textContent = vipLabel(r.vip);
+  $('#an-result-os').textContent = osLabel(os);
+  $('#an-result-slots').textContent = $('#an-slots').value.trim() || String(ADD_NODE_OS[os].slots);
+  $('#an-result-strength').textContent = STRENGTH_LABEL[state.addNode.strength] || state.addNode.strength;
+  $('#an-kits').replaceChildren(...kitActions(r.id, os, true));
+  $('#an-other-kit-link').replaceChildren(...kitActions(r.id, other, false));
+  $('#an-other-kit').hidden = false;
+  setAddNodeStep(2);
+}
+
+async function submitAddNode(ev) {
+  if (ev) ev.preventDefault();
+  if (state.addNode.step !== 1) return;
+
+  const alias = $('#an-alias').value.trim();
+  const vipRaw = $('#an-vip').value.trim();
+  const slotsRaw = $('#an-slots').value.trim();
+  const body = {
+    os: state.addNode.os,
+    dispatch_strength: state.addNode.strength,
+    pools: splitList($('#an-pools').value, ','),
+  };
+  if (slotsRaw) {
+    const slots = Number(slotsRaw);
+    if (!Number.isInteger(slots) || slots < 1) {
+      setAddNodeError('任务位必须是正整数');
+      $('#an-slots').focus();
+      return;
+    }
+    body.max_slots = slots;
+  }
+  const id = $('#an-id').value.trim();
+  if (id) body.id = id;
+  if (alias) body.alias = alias;
+  const dirs = splitList($('#an-dirs').value, ';');
+  if (dirs.length) body.dirs = dirs;
+  if (vipRaw) {
+    const vip = Number(vipRaw);
+    if (!Number.isInteger(vip) || vip < 2 || vip > 254) {
+      setAddNodeError('组网地址末段必须是 2–254 之间的整数');
+      $('#an-vip').focus();
+      return;
+    }
+    body.vip = vip;
+  }
+
+  const btn = $('#an-next');
+  btn.disabled = true;
+  btn.textContent = '登记中…';
+  setAddNodeError('');
+  try {
+    const r = await api('POST', '/api/nodes', body);
+    state.addNode.result = r;
+    renderAddNodeResult(r);
+    toast('已登记，下载安装包拷到新机器', 'ok', 5000);
+    await loadOverview();
+  } catch (e) {
+    setAddNodeError(errorText(e));
+  } finally {
+    btn.disabled = false;
+    if (state.addNode.step === 1) btn.textContent = '登记并获取安装包';
+  }
+}
+
+/* ------------------------------------------------------------------ 设置 */
+
+function renderSettings() {
+  const ov = state.overview;
+  const hub = (ov?.hubs || [])[0];
+  const failed = !!state.overviewError;
+  const loading = !ov && !failed;
+  const hubURL = hub?.url || hub?.hub || ov?.active || '—';
+  const status = $('#st-hub-status');
+  if (!status) return;
+  status.className = 'badge ' + (failed || (hub && hub.ok === false) ? 'err' : loading ? 'mute' : 'ok');
+  status.textContent = failed ? '未连接' : hub && hub.ok === false ? '未连接' : loading ? '读取中' : '已连接';
+  $('#st-hub').textContent = hubURL || '—';
+  $('#st-active').textContent = ov?.active || '—';
+  const mode = $('#st-mode');
+  if (failed || loading) {
+    mode.textContent = loading ? '读取中…' : '未知';
+  } else {
+    mode.replaceChildren(el('span', {
+      class: 'badge ' + (state.readOnly ? 'mute' : 'ok'),
+      text: state.readOnly ? '无权限' : '可执行',
+    }));
+  }
+  $('#st-version').textContent = ov?.version || state.session?.version || '—';
+}
+
+async function loadSession() {
+  try {
+    const s = await api('GET', '/api/session');
+    state.session = s;
+    renderSessionInfo();
+  } catch (e) { /* 未登录时 api() 已跳去登录页 */ }
+}
+
+function renderSessionInfo() {
+  const s = state.session;
+  if (!s) return;
+  // 没连上 hub 时 overview 拿不到 version；面板自己的版本仍应从 session 显示出来。
+  if (s.version) {
+    const vt = $('#ver-text');
+    if (vt) vt.textContent = 'farm ' + s.version;
+  }
+  const banner = $('#pw-weak-banner');
+  if (banner) {
+    banner.hidden = !s.password_weak;
+    if (s.password_weak) {
+      const len = s.password_len ? `当前密码只有 ${s.password_len} 位` : '当前密码为空';
+      $('#pw-weak-text').textContent = `${len}，少于 6 位；请设置至少 6 个字符的密码。`;
+    }
+  }
+}
+
+async function changePassword(e) {
+  e.preventDefault();
+  const oldPw = $('#pw-old').value;
+  const newPw = $('#pw-new').value;
+  const confirmPw = $('#pw-confirm').value;
+  if (!oldPw) return toast('先输入当前密码', 'err');
+  if (newPw.length < 6) return toast('新密码至少 6 个字符', 'err');
+  if (newPw !== confirmPw) return toast('两次输入的新密码不一样', 'err');
+  if (newPw === oldPw) return toast('新密码不能和当前密码一样', 'err');
+  const btn = $('#pw-save');
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try {
+    await api('POST', '/api/password', { old_password: oldPw, new_password: newPw });
+    $('#pw-form').reset();
+    toast('密码已更新，其他已登录窗口已退出', 'ok', 5000);
+    await loadSession();
+  } catch (err) {
+    toast(errorText(err), 'err', 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存新密码';
+  }
+}
+
+async function reloadHubConfig() {
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  const ok = await openConfirm({
+    title: '重读设备配置',
+    sub: 'hub 会从磁盘重新读取 nodes.yaml',
+    text: '配置会立即生效，正在运行的任务不受影响。',
+    items: ['设备增删、任务池与权重变更立即生效', '不会重启 hub 或 agent', '如果配置文件写错，可能影响后续派发'],
+    confirmLabel: '重读配置',
+  });
+  if (!ok) return;
+  const btn = $('#st-reload');
+  btn.disabled = true;
+  try {
+    const r = await api('POST', '/api/reload', {});
+    toast('配置已重读：' + (r.nodes ?? '?') + ' 台在册', 'ok');
+    await loadOverview();
+  } catch (e) {
+    toast(errorText(e), 'err', 6000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ------------------------------------------------------------------ 控制台服务 */
+
+async function loadService() {
+  try {
+    const s = await api('GET', '/api/service');
+    state.service = s;
+    renderService();
+  } catch (e) {
+    const badge = $('#svc-badge');
+    if (badge) { badge.className = 'badge err'; badge.textContent = '读取失败'; }
+  }
+}
+
+function renderService() {
+  const s = state.service;
+  if (!s) return;
+  const badge = $('#svc-badge');
+  const orb = $('#svc-orb');
+  const name = $('#svc-state');
+  const note = $('#svc-note');
+  const auto = $('#svc-auto');
+
+  const installed = !!s.installed;
+  const running = !!s.running;
+  const interactive = !!s.interactive;
+  const active = running || interactive;
+  const starting = s.state === 'starting' || s.state === 'stopping';
+  let label = '未安装';
+  let stateName = 'idle';
+  if (starting) { label = s.state === 'starting' ? '正在启动…' : '正在停止…'; stateName = 'busy'; }
+  else if (active) { label = '运行中'; stateName = 'ok'; }
+  else if (installed) { label = '已停止'; stateName = 'err'; }
+
+  if (badge) {
+    badge.className = 'badge ' + (active ? 'ok' : installed ? 'err' : 'mute');
+    badge.textContent = label;
+  }
+  if (orb) orb.dataset.state = stateName;
+  if (name) name.textContent = installed ? 'farm 控制台服务' : '当前以命令行运行';
+  if (note) {
+    note.textContent = interactive
+      ? '前台进程 · PID ' + (s.pid || '—') + ' · 打开「开机自启」会注册为系统服务'
+      : running
+        ? '后台常驻 · ' + (location.origin || 'http://127.0.0.1:8787')
+        : installed
+          ? '服务已停止，面板会短暂不可用。'
+          : (s.hint || '安装桌面端后可在这里启停与设置开机自启。');
+  }
+  const st = $('#svc-start-type');
+  if (st) {
+    st.textContent = s.start_type === 'auto' ? '自动（开机自启）' : s.start_type === 'manual' ? '手动' : s.start_type === 'disabled' ? '已禁用' : '—';
+  }
+  if (auto) {
+    auto.checked = s.start_type === 'auto';
+    auto.disabled = state.readOnly || state.serviceBusy;
+  }
+  const canService = installed && !state.readOnly && !state.serviceBusy;
+  const canStop = active && !state.readOnly && !state.serviceBusy;
+  [['#svc-start', canService], ['#svc-stop', canStop], ['#svc-restart', canService]].forEach(([id, can]) => {
+    const b = $(id);
+    if (b) b.disabled = !can;
+  });
+}
+
+async function serviceAction(action) {
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  const installed = !!state.service?.installed;
+  const interactive = !!state.service?.interactive;
+  if ((action === 'start' || action === 'restart') && !installed) return toast('服务未安装', 'err');
+  if (action === 'stop' && !installed && !interactive) return toast('没有可停止的面板进程', 'err');
+  if (action === 'stop') {
+    const ok = await openConfirm({
+      title: '停止控制台',
+      sub: installed ? '农场控制台服务' : '当前前台进程',
+      text: '停止后这个页面会立即断开，设备与任务本身不受影响。',
+      items: installed
+        ? ['后台服务会停止，开机自启仍然保留', '重新启动：farm ui start 或系统服务管理器']
+        : ['需要重新运行 farm ui 才能打开面板', '设备、agent 和 hub 都不受影响'],
+      confirmLabel: '停止控制台',
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  if (action === 'restart') {
+    const ok = await openConfirm({
+      title: '重启控制台',
+      sub: installed ? '农场控制台服务' : '当前进程',
+      text: '页面会断开几秒，服务重启后自动恢复。',
+      confirmLabel: '重启',
+    });
+    if (!ok) return;
+  }
+  state.serviceBusy = true;
+  renderService();
+  try {
+    await api('POST', '/api/service', { action });
+    if (action === 'stop') {
+      showStoppedScreen();
+      return;
+    }
+    toast(action === 'start' ? '正在启动服务…' : '正在重启服务…', 'ok');
+    setTimeout(loadService, 1500);
+    setTimeout(loadService, 4500);
+  } catch (e) {
+    toast(errorText(e), 'err', 5000);
+  } finally {
+    state.serviceBusy = false;
+    setTimeout(renderService, 250);
+  }
+}
+
+function showStoppedScreen() {
+  stopTimer();
+  closeWatch();
+  const screen = $('#stopped-screen');
+  if (screen) screen.hidden = false;
+  $('#scrim').hidden = true;
+  setTimeout(() => {
+    const retry = $('#stopped-retry');
+    if (retry) retry.focus();
+  }, 50);
+}
+
+async function toggleAutostart(ev) {
+  const on = ev.target.checked;
+  if (state.readOnly) { ev.target.checked = !on; return toast('当前没有执行权限', 'err'); }
+  if (on && state.service && !state.service.installed) {
+    const ok = await openConfirm({
+      title: '开启开机自启',
+      sub: '当前面板以命令行运行，还没有注册控制台服务',
+      text: '开机自启要先把控制台注册为系统服务（Windows 需要管理员权限）。',
+      items: ['注册 farm-ui 系统服务并设为自动启动', '当前页面不会中断；下次开机由服务接管'],
+      confirmLabel: '注册并开启',
+    });
+    if (!ok) { ev.target.checked = false; return; }
+    state.serviceBusy = true;
+    renderService();
+    try {
+      await api('POST', '/api/service', { action: 'install' });
+      toast('已注册控制台服务并开启开机自启', 'ok', 5000);
+      await loadService();
+    } catch (e) {
+      ev.target.checked = false;
+      toast(errorText(e), 'err', 7000);
+    } finally {
+      state.serviceBusy = false;
+      renderService();
+    }
+    return;
+  }
+  state.serviceBusy = true;
+  renderService();
+  try {
+    await api('POST', '/api/service', { action: 'autostart', enabled: on });
+    toast(on ? '已开启开机自启' : '已关闭开机自启', 'ok');
+    await loadService();
+  } catch (e) {
+    ev.target.checked = !on;
+    toast(errorText(e), 'err', 5000);
+  } finally {
+    state.serviceBusy = false;
+    renderService();
+  }
+}
+
+/* ------------------------------------------------------------------ Hub 页 */
+
+function renderHubPage() {
+  const ov = state.overview;
+  const box = $('#hub-cards');
+  if (!box) return;
+  if (!ov) { box.replaceChildren(); return; }
+  const primary = (ov.active || '').replace(/\/+$/, '');
+  const eps = ov.hubs || [];
+  box.replaceChildren(...eps.map(h => {
+    const base = (h.hub || '').replace(/\/+$/, '');
+    const down = !h.ok;
+    const isPrimary = base === primary;
+    const actions = el('div', { class: 'hub-actions' });
+    if (h.fp) {
+      actions.append(el('button', {
+        class: 'btn sm', type: 'button', text: '复制指纹',
+        onclick: (ev) => { ev.stopPropagation(); copyText(h.fp); },
+      }));
+    }
+    return el('div', { class: 'hub-card' + (down ? ' down' : '') + (isPrimary ? ' primary' : '') },
+      el('div', { class: 'hub-card-top' },
+        el('span', { class: 'dot', dataset: { state: down ? 'err' : 'ok' } }),
+        el('span', { class: 'hub-host', text: base.replace('https://', '') }),
+        el('span', { class: 'spacer' }),
+        isPrimary ? el('span', { class: 'badge info', text: '当前' }) : null,
+        el('span', { class: 'badge ' + (down ? 'err' : 'ok'), text: down ? '挂' : '正常' })),
+      el('div', { class: 'hub-sub' },
+        down ? el('span', { text: h.error || '连不上' })
+          : el('span', {}, el('b', { text: (h.nodes_online || 0) }), ' 在线 / ', el('b', { text: (h.nodes_total || 0) }), ' 在册'),
+        !down && el('span', { text: h.latency_ms + 'ms' }),
+        !down && h.nodes_stale ? el('span', { text: (h.nodes_stale || 0) + ' 假在线' }) : null,
+        !down ? el('span', { text: h.fp_match ? '证书匹配' : '证书不符' }) : null,
+        isPrimary && state.metrics ? el('span', { text: '运行 ' + fmtUptime(state.metrics.uptime_sec) }) : null),
+      h.fp ? el('div', { class: 'hub-fp' },
+        el('span', { text: 'SHA-256 ' + h.fp, title: h.fp })) : null,
+      actions);
+  }));
+}
+
+const HUB_INSTALL = {
+  linux: {
+    cmd: 'curl -fsSL https://github.com/Spengdada/farm/releases/latest/download/install-hub.sh | sudo bash',
+    url: 'https://github.com/Spengdada/farm/releases/latest/download/install-hub.sh',
+    label: 'install-hub.sh',
+  },
+  windows: {
+    cmd: 'irm https://github.com/Spengdada/farm/releases/latest/download/install-hub.ps1 | iex',
+    url: 'https://github.com/Spengdada/farm/releases/latest/download/install-hub.ps1',
+    label: 'install-hub.ps1',
+  },
+};
+
+function renderHubChange() {
+  const c = HUB_INSTALL[state.hubChangeOs] || HUB_INSTALL.linux;
+  const ic = $('#hc-install-cmd');
+  if (ic) ic.textContent = c.cmd;
+  const lg = $('#hc-login-cmd');
+  if (lg) lg.textContent = 'farm login https://<新地址>:8710 --token <管理员令牌>';
+  const dl = $('#hc-download');
+  if (dl) {
+    dl.href = c.url;
+    const lbl = $('#hc-download-label');
+    if (lbl) lbl.textContent = c.label;
+  }
+  selectSeg('#hc-os', 'os', state.hubChangeOs);
+}
+
+function openHubChange() {
+  renderHubChange();
+  $('#hub-change-dialog').showModal();
+}
+
+/* ------------------------------------------------------------------ 指标 */
+
+async function loadMetrics() {
+  try {
+    state.metrics = await api('GET', '/api/metrics');
+    renderMetrics();
+    if (state.view === 'audit') renderAudit();
+  } catch (e) {
+    if (state.view === 'hubs') $('#sync').textContent = '指标读取失败';
+  }
+}
+
+function renderMetrics() {
+  const m = state.metrics;
+  if (!m) return;
+  const set = (id, text) => { const n = $(id); if (n) n.textContent = text; };
+  set('#m-nodes', `${m.nodes_online || 0} / ${m.nodes_total || 0}`);
+  set('#m-nodes-note', `在线 ${m.nodes_online || 0} · 在册 ${m.nodes_total || 0}`);
+  set('#m-uptime', fmtUptime(m.uptime_sec));
+  set('#m-goroutines', `${m.goroutines || 0} 个协程`);
+  const healthOrb = $('#hub-health-orb');
+  if (healthOrb) {
+    const low = (m.disk_free_mb || 0) > 0 && m.disk_free_mb < 5 * 1024;
+    healthOrb.dataset.state = low ? 'busy' : 'ok';
+    healthOrb.title = low ? 'hub 磁盘剩余不足 5 GB' : 'hub 存储正常';
+  }
+
+  const jobs = m.jobs || {};
+  const order = [
+    ['done', '完成', 'ok'],
+    ['running', '运行中', 'info'],
+    ['queued', '排队', ''],
+    ['failed', '失败', 'err'],
+    ['unknown', '未知', 'warn'],
+  ];
+  const total = order.reduce((sum, [k]) => sum + (jobs[k] || 0), 0);
+  set('#m-jobs', fmtCount(total));
+  set('#m-jobs-note', `排队 ${jobs.queued || 0} · 运行 ${jobs.running || 0}`);
+  set('#m-jobs-total', `共 ${fmtCount(total)} 条`);
+
+  const max = Math.max(1, ...order.map(([k]) => jobs[k] || 0));
+  const bars = $('#m-job-bars');
+  if (bars) {
+    bars.replaceChildren(...order.map(([k, label, cls]) => {
+      const n = jobs[k] || 0;
+      const clickable = k === 'failed' || k === 'unknown';
+      return el(clickable ? 'button' : 'div', {
+        class: 'bar-row' + (clickable ? ' bar-button' : ''),
+        type: clickable ? 'button' : null,
+        title: clickable ? '查看' + label + '任务' : null,
+        onclick: clickable ? () => setView('jobs', { jobFilter: k }) : null,
+      },
+      el('span', { class: 'bar-label', text: label }),
+      el('span', { class: 'bar-track' }, el('i', {
+        class: cls,
+        style: 'width:' + Math.max(n ? 2 : 0, (n / max) * 100) + '%',
+      })),
+      el('span', { class: 'bar-count' }, fmtCount(n), el('span', { text: fmtPct(n, total) })));
+    }));
+  }
+
+  set('#m-audit', fmtCount(m.audit_rows) + ' 条');
+  set('#m-db', fmtBytes(m.db_size_bytes));
+  set('#m-disk', fmtBytes((m.disk_free_mb || 0) * 1024 * 1024));
+
+  renderJobCounts();
+  if (state.overview) renderHero();
+  renderHubPage();
+}
+
+/* ------------------------------------------------------------------ 审计 */
+
+function fillAuditFilters() {
+  const sel = $('#a-node');
+  if (!sel) return;
+  const cur = sel.value;
+  const nodes = (state.overview?.nodes || []).slice().sort((a, b) => a.node_id.localeCompare(b.node_id));
+  sel.replaceChildren(
+    el('option', { value: '', text: '全部设备' }),
+    ...nodes.map(n => el('option', { value: n.node_id, text: n.node_id + (n.alias ? ' · ' + n.alias : '') })));
+  if (cur) sel.value = cur;
+}
+
+function auditDate(id, endOfDay) {
+  const v = $(id).value;
+  if (!v) return '';
+  const [y, m, d] = v.split('-').map(Number);
+  const dt = endOfDay ? new Date(y, m - 1, d + 1, 0, 0, 0, 0) : new Date(y, m - 1, d, 0, 0, 0, 0);
+  return isNaN(dt) ? '' : dt.toISOString();
+}
+
+async function loadAudit(reset) {
+  const a = state.audit;
+  const since = auditDate('#a-since', false);
+  const until = auditDate('#a-until', true);
+  if (since && until && since > until) {
+    toast('起始日期不能晚于结束日期', 'err');
+    return;
+  }
+  if (a.loading) { a.pending = true; return; }
+  a.loading = true;
+  renderAudit();
+
+  const q = new URLSearchParams();
+  q.set('limit', '100');
+  const node = $('#a-node').value;
+  const action = $('#a-action').value.trim();
+  const caller = $('#a-caller').value;
+  if (node) q.set('node', node);
+  if (action) q.set('action', action);
+  if (caller) q.set('caller', caller);
+  if (since) q.set('since', since);
+  if (until) q.set('until', until);
+  if (!reset && a.nextBefore) q.set('before', String(a.nextBefore));
+
+  try {
+    const d = await api('GET', '/api/audit?' + q.toString());
+    const items = d.items || [];
+    a.rows = reset ? items : a.rows.concat(items);
+    a.nextBefore = d.next_before || 0;
+    a.loaded = true;
+    $('#sync').textContent = '同步 ' + fmtTime(new Date().toISOString());
+  } catch (e) {
+    toast('拿不到审计：' + e.message, 'err', 5000);
+  } finally {
+    a.loading = false;
+    if (a.pending) {
+      a.pending = false;
+      loadAudit(true);
+      return;
+    }
+    renderAudit();
+  }
+}
+
+const AUDIT_DANGER = new Set(['delete', 'rotate', 'admin_rotate', 'danger_blocked', 'submit_rejected', 'node_remove']);
+const AUDIT_WARN = new Set(['admin_state', 'node_patch', 'node_rename', 'job_resolve', 'job_gc', 'node_expired', 'job_result_stale', 'operator_password', 'dispatch_state', 'cancel']);
+
+function auditActionCell(action) {
+  const a = String(action || '—');
+  const cls = AUDIT_DANGER.has(a) ? 'err' : AUDIT_WARN.has(a) ? 'warn' : 'mute';
+  return el('td', { class: 'a-action' },
+    el('span', { class: 'badge ' + cls, text: a, title: cls === 'err' ? '高风险动作' : cls === 'warn' ? '需要留意的动作' : a }));
+}
+
+function auditBadge(status) {
+  const s = String(status || '').trim();
+  switch (s.toLowerCase()) {
+    case 'ok': case 'done': return { cls: 'ok', text: s.toLowerCase() };
+    case 'queued': return { cls: 'info', text: 'queued' };
+    case 'failed': case 'error': return { cls: 'err', text: s.toLowerCase() };
+    case 'running': return { cls: 'info', text: 'running' };
+    case 'denied': case 'blocked': return { cls: 'err', text: s };
+    default: return { cls: s ? 'warn' : 'mute', text: s || '—' };
+  }
+}
+
+function renderAudit() {
+  const a = state.audit;
+  const body = $('#a-body');
+  if (!body) return;
+  if (!a.loaded && a.loading) {
+    body.replaceChildren(el('tr', { class: 'empty' }, el('td', { colspan: '6', text: '读取中…' })));
+  } else if (!a.rows.length) {
+    body.replaceChildren(el('tr', { class: 'empty' }, el('td', { colspan: '6', text: '没有匹配的审计记录' })));
+  } else {
+    body.replaceChildren(...a.rows.map(r => {
+      const st = auditBadge(r.status);
+      const target = r.target || '—';
+      const label = st.text.length > 32 ? st.text.slice(0, 30) + '…' : st.text;
+      return el('tr', {},
+        el('td', { class: 'a-time', text: fmtDateTime(r.at) }),
+        el('td', { class: 'a-caller', text: r.caller || '—' }),
+        el('td', { class: 'a-node', text: r.node_id || '—' }),
+        auditActionCell(r.action),
+        el('td', { class: 'a-target', title: target, text: target }),
+        el('td', {}, el('span', { class: 'badge ' + st.cls, title: st.text, text: label })));
+    }));
+  }
+
+  const base = `已加载 ${fmtCount(a.rows.length)} 条`;
+  const total = state.metrics ? ` · 库内 ${fmtCount(state.metrics.audit_rows)} 条` : '';
+  $('#a-meta').textContent = a.loading ? '读取中…' : base + total;
+  $('#a-more').disabled = a.loading || !a.nextBefore;
+  $('#a-end').textContent = a.loading ? '正在读取…'
+    : a.nextBefore ? '按时间倒序，还有更早的记录'
+      : a.loaded ? '已到最早一条' : '按时间倒序，游标翻页';
+}
+
+/* ------------------------------------------------------------------ 任务 */
+
+function fillJobFilters() {
+  const sel = $('#job-node');
+  if (!sel) return;
+  const cur = state.jobNode || sel.value;
+  const nodes = (state.overview?.nodes || []).slice().sort((a, b) => a.node_id.localeCompare(b.node_id));
+  sel.replaceChildren(
+    el('option', { value: '', text: '全部设备' }),
+    ...nodes.map(n => el('option', { value: n.node_id, text: n.node_id + (n.alias ? ' · ' + n.alias : '') })));
+  sel.value = cur || '';
+  state.jobNode = sel.value;
+  renderJobCounts();
+}
+
+function renderJobCounts() {
+  const jobs = state.metrics?.jobs || {};
+  const total = ['done', 'failed', 'unknown', 'queued', 'running'].reduce((s, k) => s + (jobs[k] || 0), 0);
+  const counts = {
+    all: total,
+    queued: jobs.queued || 0,
+    running: jobs.running || 0,
+    abnormal: (jobs.failed || 0) + (jobs.unknown || 0),
+    failed: jobs.failed || 0,
+    unknown: jobs.unknown || 0,
+  };
+  $$('#job-filter .seg-count').forEach(span => {
+    const v = counts[span.dataset.count];
+    span.textContent = v ? fmtCount(v) : '';
+  });
+}
+
+function jobsFilterSummary() {
+  const parts = [];
+  if (state.jobNode) parts.push('设备 ' + nodeName(state.jobNode));
+  if (state.jobQ) parts.push('命令含「' + state.jobQ + '」');
+  if (state.jobRange === 'today') parts.push('今天');
+  if (state.jobRange === '7d') parts.push('近 7 天');
+  if (state.jobTruncated) parts.push('仅扫描最近 2000 条');
+  return parts.length ? '筛选：' + parts.join(' · ') : '';
+}
+
+async function loadJobs(page = state.jobsPage, silent = false) {
+  const table = $('.jobs-table-wrap');
+  if (table && !silent) table.setAttribute('aria-busy', 'true');
+  const metaEl = $('#jobs-meta');
+  if (metaEl && !silent) metaEl.textContent = '筛选中…';
+  try {
+    const q = new URLSearchParams({ limit: '50', page: String(page) });
+    const status = JOB_STATUS_FILTER[state.jobFilter] || '';
+    if (status) q.set('status', status);
+    if (state.jobNode) q.set('node', state.jobNode);
+    if (state.jobQ) q.set('q', state.jobQ);
+    const since = jobRangeSince(state.jobRange);
+    if (since) q.set('since', since);
+    const d = await api('GET', '/api/jobs?' + q.toString());
+    if (Array.isArray(d)) {
+      state.jobs = d;
+      state.jobsPage = 1;
+      state.jobsHasMore = false;
+      state.jobsTotal = d.length;
+      state.jobsTruncated = false;
+    } else {
+      state.jobs = d.items || [];
+      state.jobsPage = d.page || page;
+      state.jobsHasMore = !!d.has_more;
+      state.jobsTotal = d.total || 0;
+      state.jobsTruncated = !!d.truncated;
+    }
+    renderJobs();
+    const fm = $('#jobs-filter-meta');
+    if (fm) fm.textContent = jobsFilterSummary();
+    return true;
+  } catch (e) {
+    if (metaEl) metaEl.textContent = '读取失败';
+    toast('拿不到任务表：' + e.message, 'err', 5000);
+    return false;
+  } finally {
+    if (table) table.removeAttribute('aria-busy');
+  }
+}
+
+function jobRow(j) {
+  const st = jobStatus(j.status);
+  const live = j.status === 'queued' || j.status === 'running';
+  const cmd = String(j.cmd || '').replace(/\s+/g, ' ').trim();
+  const reason = j.term_reason && !live && j.status !== 'done' ? String(j.term_reason) : '';
+  const row = el('tr', { 'data-job-id': j.job_id, 'data-status': j.status, tabindex: '0', 'aria-label': '查看任务 ' + j.job_id },
+    el('td', { class: 'pick' },
+      el('input', {
+        class: 'row-check', type: 'checkbox', 'aria-label': '选择任务 ' + j.job_id,
+        onclick: (e) => { e.stopPropagation(); toggleSelectJob(j.job_id, e.target.checked); },
+        onkeydown: (e) => e.stopPropagation(),
+      })),
+    el('td', { class: 'id' },
+      el('span', { class: 'id-main', text: j.job_id.slice(-14), title: j.job_id }),
+      j.priority && j.priority !== 3
+        ? el('span', { class: 'badge ' + priorityClass(j.priority), text: 'P' + j.priority, title: priorityLabel(j.priority) })
+        : null),
+    el('td', {},
+      el('div', { class: 'cell-node' },
+        el('b', { text: nodeName(j.target_node), title: nodeName(j.target_node) }),
+        el('span', { text: j.target_node }))),
+    el('td', {}, el('span', { class: 'cmd-cell', text: cmd || '—', title: j.cmd || '' })),
+    el('td', {},
+      el('div', { class: 'cell-status' },
+        el('span', { class: 'badge ' + st.cls, text: st.text }),
+        reason ? el('span', { class: 'term-reason', text: '· ' + reason, title: '终止原因：' + reason }) : null)),
+    el('td', { class: 'num' },
+      el('span', { class: 'cell-pair' },
+        el('b', { text: live ? '—' : String(j.exit_code) }),
+        el('i', { text: fmtDur(j.created_at, j.finished_at) }))),
+    el('td', { class: 'num' },
+      el('span', { class: 'time-rel', text: fmtRelative(j.created_at), title: fmtDateTime(j.created_at) + ' · ' + j.created_at })));
+  row.addEventListener('click', (e) => {
+    if (e.target.closest('.row-check')) return;
+    openDrawer(j.job_id, row);
+  });
+  row.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('.row-check')) return;
+    e.preventDefault();
+    openDrawer(j.job_id, row);
+  });
+  if (state.selectedJobs.has(j.job_id)) {
+    row.classList.add('selected');
+    const cb = $('.row-check', row);
+    if (cb) cb.checked = true;
+  }
+  return row;
+}
+
+function renderJobs() {
+  const body = $('#jobs-body');
+  if (!body) return;
+  $('#jobs-meta').textContent = `共 ${fmtCount(state.jobsTotal)} 条 · 第 ${state.jobsPage} 页 · 本页 ${state.jobs.length} 条`;
+  $('#jobs-page').textContent = state.jobsPage;
+  $('#jobs-prev').disabled = state.jobsPage <= 1;
+  $('#jobs-next').disabled = !state.jobsHasMore;
+
+  if (!state.jobs.length) {
+    body.replaceChildren(el('tr', { class: 'empty' }, el('td', { colspan: '7', text: '没有任务' })));
+    syncJobSelectionUI();
+    return;
+  }
+  body.replaceChildren(...state.jobs.map(jobRow));
+  syncJobSelectionUI();
+}
+
+function toggleSelectJob(id, on) {
+  if (on) state.selectedJobs.add(id);
+  else state.selectedJobs.delete(id);
+  const row = $(`#jobs-body tr[data-job-id="${CSS.escape(id)}"]`);
+  if (row) row.classList.toggle('selected', on);
+  syncJobSelectionUI();
+}
+
+function syncJobSelectionUI() {
+  const pageIds = state.jobs.map(j => j.job_id);
+  const selectedOnPage = pageIds.filter(id => state.selectedJobs.has(id));
+  const all = $('#jobs-all');
+  if (all) {
+    all.checked = pageIds.length > 0 && selectedOnPage.length === pageIds.length;
+    all.indeterminate = selectedOnPage.length > 0 && selectedOnPage.length < pageIds.length;
+  }
+  const bar = $('#jobs-bulk');
+  if (bar) bar.hidden = state.selectedJobs.size === 0;
+  const n = $('#jobs-selected');
+  if (n) n.textContent = String(state.selectedJobs.size);
+}
+
+function clearJobSelection() {
+  state.selectedJobs.clear();
+  $$('#jobs-body .row-check').forEach(cb => { cb.checked = false; });
+  $$('#jobs-body tr.selected').forEach(tr => tr.classList.remove('selected'));
+  syncJobSelectionUI();
+}
+
+function jobFilterQuery(page, limit) {
+  const q = new URLSearchParams({ limit: String(limit), page: String(page) });
+  const status = JOB_STATUS_FILTER[state.jobFilter] || '';
+  if (status) q.set('status', status);
+  if (state.jobNode) q.set('node', state.jobNode);
+  if (state.jobQ) q.set('q', state.jobQ);
+  const since = jobRangeSince(state.jobRange);
+  if (since) q.set('since', since);
+  return q;
+}
+
+async function exportJobsCSV() {
+  const btn = $('#jobs-export');
+  if (btn) btn.disabled = true;
+  try {
+    const rows = [];
+    let truncated = false;
+    for (let page = 1; page <= 25; page++) {
+      const d = await api('GET', '/api/jobs?' + jobFilterQuery(page, 200).toString());
+      const items = d.items || (Array.isArray(d) ? d : []);
+      rows.push(...items);
+      if (d.truncated) truncated = true;
+      if (rows.length >= 5000) { truncated = true; break; }
+      if (Array.isArray(d) || !d.has_more) break;
+    }
+    if (!rows.length) return toast('当前筛选没有可导出的任务', 'err');
+    const out = [['任务 ID', '设备 ID', '设备名', '类型', '状态', '终止原因', '退出码', '耗时', '开始时间', '命令']];
+    for (const j of rows) {
+      out.push([
+        j.job_id, j.target_node, nodeName(j.target_node), j.kind, jobStatus(j.status).text,
+        j.term_reason || '', j.exit_code, fmtDur(j.created_at, j.finished_at),
+        fmtDateTime(j.created_at), j.cmd || '',
+      ]);
+    }
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    downloadCSV(`farm-jobs-${stamp}.csv`, out);
+    toast(`已导出 ${fmtCount(rows.length)} 条任务` + (truncated ? '（结果已截断，可用更精确的筛选）' : ''), 'ok', 5000);
+  } catch (e) {
+    toast('导出失败：' + errorText(e), 'err', 6000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function bulkCancelJobs() {
+  const ids = [...state.selectedJobs];
+  if (!ids.length) return;
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  const ok = await openConfirm({
+    title: '批量撤销任务', sub: ids.length + ' 条任务',
+    text: '只撤销排队中或运行中的任务；已结束的任务会被跳过。',
+    items: ['撤销会尽力终止机器上的进程', '失败的任务不会自动重试', '操作会逐条写入审计'],
+    requireText: '撤销',
+    inputLabel: '输入「撤销」确认批量操作',
+    confirmLabel: '撤销 ' + ids.length + ' 条',
+    danger: true,
+  });
+  if (!ok) return;
+  let done = 0, failed = 0;
+  for (let i = 0; i < ids.length; i += 4) {
+    const batch = ids.slice(i, i + 4);
+    const results = await Promise.allSettled(batch.map(id => api('POST', '/api/cancel?id=' + encodeURIComponent(id))));
+    results.forEach(r => { r.status === 'fulfilled' ? done++ : failed++; });
+  }
+  toast(`撤销完成：成功 ${done} 条` + (failed ? `，失败 ${failed} 条` : ''), failed ? 'err' : 'ok', 6000);
+  clearJobSelection();
+  loadJobs(state.jobsPage);
+  loadMetrics();
+}
+
+async function cleanupTerminalJobs() {
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  const btn = $('#jobs-gc');
+  if (btn) btn.disabled = true;
+  try {
+    const preview = await api('POST', '/api/jobs/gc', { dry_run: true, all: true });
+    if (!preview.candidates) return toast('没有可清理的完成 / 失败任务', 'ok', 4000);
+    const ok = await openConfirm({
+      title: '清理任务', sub: preview.candidates + ' 条候选',
+      text: '会永久删除全部已结束（完成 / 失败）的任务记录与输出日志。unknown 任务永远不会被自动清理。',
+      items: ['清理范围：done / failed', '不限时间，全部历史任务', '删除后无法从面板恢复'],
+      requireText: '清理',
+      inputLabel: '输入「清理」确认删除',
+      confirmLabel: '永久清理 ' + preview.candidates + ' 条',
+      danger: true,
+    });
+    if (!ok) return;
+    const r = await api('POST', '/api/jobs/gc', { dry_run: false, confirm: true, all: true });
+    toast(`已清理 ${fmtCount(r.deleted)} 条任务`, 'ok', 5000);
+    clearJobSelection();
+    loadJobs(1);
+    loadMetrics();
+  } catch (e) {
+    toast('清理失败：' + errorText(e), 'err', 6000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function exportAuditCSV() {
+  const btn = $('#a-export');
+  if (btn) btn.disabled = true;
+  try {
+    const base = new URLSearchParams({ limit: '200' });
+    const node = $('#a-node').value;
+    const action = $('#a-action').value.trim();
+    const caller = $('#a-caller').value;
+    const since = auditDate('#a-since', false);
+    const until = auditDate('#a-until', true);
+    if (node) base.set('node', node);
+    if (action) base.set('action', action);
+    if (caller) base.set('caller', caller);
+    if (since) base.set('since', since);
+    if (until) base.set('until', until);
+    const rows = [];
+    let before = 0;
+    let truncated = false;
+    for (let i = 0; i < 25; i++) {
+      const q = new URLSearchParams(base);
+      if (before) q.set('before', String(before));
+      const d = await api('GET', '/api/audit?' + q.toString());
+      rows.push(...(d.items || []));
+      before = d.next_before || 0;
+      if (rows.length >= 5000) { truncated = true; break; }
+      if (!before) break;
+    }
+    if (!rows.length) return toast('当前筛选没有可导出的审计记录', 'err');
+    const out = [['时间', '操作者', '设备', '动作', '内容', '结果']];
+    for (const r of rows) out.push([fmtDateTime(r.at), r.caller || '', r.node_id || '', r.action || '', r.target || '', r.status || '']);
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    downloadCSV(`farm-audit-${stamp}.csv`, out);
+    toast(`已导出 ${fmtCount(rows.length)} 条审计记录` + (truncated ? '（最多 5000 条，可用筛选缩小范围）' : ''), 'ok', 5000);
+  } catch (e) {
+    toast('导出失败：' + errorText(e), 'err', 6000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function utf8Bytes(s) {
+  try { return new TextEncoder().encode(s).length; } catch { return String(s).length; }
+}
+
+function closeWatch() {
+  if (state.watchES) {
+    state.watchES.close();
+    state.watchES = null;
+  }
+  const live = $('#d-live');
+  if (live) live.hidden = true;
+}
+
+function setLivePill(text, visible) {
+  const pill = $('#d-live');
+  if (!pill) return;
+  pill.hidden = !visible;
+  if (visible) pill.replaceChildren(el('i'), el('span', { text }));
+}
+
+function setDrawerOutput(text, rawText) {
+  const out = $('#d-out');
+  const raw = rawText === undefined ? text : rawText;
+  out.hidden = false;
+  out.textContent = text;
+  state.drawerBytes = utf8Bytes(raw);
+  state.drawerHasOutput = raw.length > 0;
+  updateOutputMeta();
+  out.scrollTop = out.scrollHeight;
+}
+
+function appendDrawerOutput(chunk) {
+  const out = $('#d-out');
+  if (!state.drawerHasOutput) {
+    out.textContent = '';
+    state.drawerHasOutput = true;
+    state.drawerBytes = 0;
+  }
+  out.textContent += chunk;
+  state.drawerBytes += utf8Bytes(chunk);
+  updateOutputMeta();
+  if ($('#d-autoscroll').checked) out.scrollTop = out.scrollHeight;
+}
+
+function updateOutputMeta() {
+  const meta = $('#d-out-meta');
+  if (!meta) return;
+  const size = state.drawerBytes >= 1024 * 1024
+    ? (state.drawerBytes / (1024 * 1024)).toFixed(1) + ' MB'
+    : state.drawerBytes >= 1024
+      ? (state.drawerBytes / 1024).toFixed(1) + ' KB'
+      : state.drawerBytes + ' B';
+  meta.textContent = '输出 · ' + size;
+}
+
+function renderDrawerHeader(j) {
+  const st = jobStatus(j.status);
+  $('#d-title').textContent = j.job_id;
+  $('#d-sub').replaceChildren(
+    el('span', { class: 'badge ' + st.cls, text: st.text }),
+    el('span', { text: nodeName(j.target_node) + ' · ' + j.kind }));
+}
+
+function renderDrawerKV(j) {
+  const kv = [
+    ['命令', j.cmd || '—'],
+    ['执行目录', j.cwd || '—'],
+    ['优先级', `${priorityLabel(j.priority || 3)}（${j.priority || 3}）`],
+    ['退出码', j.status === 'queued' || j.status === 'running' ? '—' : String(j.exit_code)],
+    ['耗时', fmtDur(j.created_at, j.finished_at)],
+    ['开始', fmtDateTime(j.created_at)],
+    ['结束', j.finished_at ? fmtDateTime(j.finished_at) : '—'],
+    ['终止原因', j.term_reason || '—'],
+    ['输出文件', j.output_path || '—'],
+  ];
+  $('#d-kv').replaceChildren(...kv.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
+}
+
+async function resolveJob(id, action, label) {
+  if (state.readOnly) return toast('当前没有执行权限', 'err');
+  const ok = await openConfirm({
+    title: label, sub: id,
+    text: `这条任务当前是 unknown（结果不明），系统不会自动重跑。人工定论后将记录为「${label}」。`,
+    items: action === 'retry'
+      ? ['会重新排队并生成新的任务记录', '原任务保留为 unknown 供追溯', '请确认机器上不会重复执行同一份工作']
+      : ['原任务的最终状态会被改写', '不会再次连接目标机器执行', '操作会写入审计记录'],
+    confirmLabel: label,
+    danger: action !== 'done',
+  });
+  if (!ok) return;
+  try {
+    await api('POST', '/api/job/resolve', { id, action, note: 'UI 人工处置：' + label });
+    toast(`任务已${label}`, 'ok', 4000);
+    closeWatch();
+    const d = await api('GET', '/api/job?id=' + encodeURIComponent(id));
+    state.drawerJob = d.job;
+    renderDrawerHeader(d.job);
+    renderDrawerKV(d.job);
+    renderDrawerActions(d.job);
+    if (d.job.status === 'queued' || d.job.status === 'running') {
+      setDrawerOutput('', '');
+      startWatch(id);
+    }
+    loadJobs(state.jobsPage);
+    loadMetrics();
+  } catch (e) {
+    toast(errorText(e), 'err', 6000);
+  }
+}
+
+function renderDrawerActions(j) {
+  const actions = $('#d-actions');
+  const callout = $('#d-callout');
+  const live = j.status === 'queued' || j.status === 'running';
+  const items = [];
+  if (j.status === 'unknown' && !state.readOnly) {
+    callout.hidden = false;
+    callout.replaceChildren(
+      el('b', { text: '这条任务处于 unknown。' }),
+      el('span', { text: ' 系统不会自动重跑，必须由人确认现场后给出结论。' }));
+    items.push(el('button', { class: 'btn sm', type: 'button', text: '标记完成', onclick: () => resolveJob(j.job_id, 'done', '标记完成') }));
+    items.push(el('button', { class: 'btn sm danger', type: 'button', text: '标记失败', onclick: () => resolveJob(j.job_id, 'failed', '标记失败') }));
+    items.push(el('button', { class: 'btn sm', type: 'button', text: '人工重试', onclick: () => resolveJob(j.job_id, 'retry', '人工重试') }));
+  } else {
+    callout.hidden = true;
+    callout.replaceChildren();
+  }
+  if (live && !state.readOnly) {
+    items.push(el('button', {
+      class: 'btn sm danger', type: 'button', text: '撤销任务',
+      onclick: async () => {
+        const ok = await openConfirm({
+          title: '撤销任务', sub: j.job_id,
+          text: '撤销后任务会进入 failed，正在机器上执行的进程会被尽力终止。',
+          confirmLabel: '撤销', danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api('POST', '/api/cancel?id=' + encodeURIComponent(j.job_id));
+          toast('已撤销 ' + j.job_id.slice(-8), 'ok');
+          closeWatch();
+          const d = await api('GET', '/api/job?id=' + encodeURIComponent(j.job_id));
+          state.drawerJob = d.job;
+          renderDrawerHeader(d.job);
+          renderDrawerKV(d.job);
+          renderDrawerActions(d.job);
+          loadJobs(state.jobsPage);
+        } catch (e) { toast(errorText(e), 'err', 5000); }
+      },
+    }));
+  }
+  actions.replaceChildren(...items);
+}
+
+function startWatch(id) {
+  closeWatch();
+  setLivePill('实时输出中', true);
+  const es = new EventSource('/api/watch?id=' + encodeURIComponent(id) + '&since=' + encodeURIComponent(String(state.drawerBytes)));
+  state.watchES = es;
+  es.onopen = () => { if (state.watchES === es) setLivePill('实时输出中', true); };
+  es.addEventListener('job', (ev) => {
+    try {
+      const j = JSON.parse(ev.data);
+      state.drawerJob = j;
+      renderDrawerHeader(j);
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('out', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.chunk) appendDrawerOutput(d.chunk);
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('end', async () => {
+    closeWatch();
+    const out = $('#d-out-meta');
+    if (out) out.textContent = '已结束';
+    try {
+      const d = await api('GET', '/api/job?id=' + encodeURIComponent(id));
+      state.drawerJob = d.job;
+      renderDrawerHeader(d.job);
+      renderDrawerKV(d.job);
+      renderDrawerActions(d.job);
+      loadJobs(state.jobsPage);
+      loadMetrics();
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('fail', (ev) => {
+    closeWatch();
+    let msg = '实时输出中断';
+    try { msg = JSON.parse(ev.data).error || msg; } catch { /* ignore */ }
+    const callout = $('#d-callout');
+    callout.hidden = false;
+    callout.replaceChildren(el('b', { text: '实时输出中断：' }), el('span', { text: msg }));
+  });
+  es.onerror = () => {
+    if (state.watchES === es) setLivePill('连接中断，重连中…', true);
+  };
+}
+
+async function openDrawer(id, trigger) {
+  state.drawerKind = 'job';
+  state.drawerTrigger = trigger || document.activeElement;
+  state.drawerJob = null;
+  closeWatch();
+  $('#drawer').hidden = false;
+  $('#scrim').hidden = false;
+  $('#drawer').setAttribute('aria-label', '任务详情');
+  $('#d-title').textContent = id;
+  $('#d-sub').textContent = '读取中…';
+  $('#d-kv').replaceChildren();
+  $('#d-token').hidden = true;
+  $('#d-token').replaceChildren();
+  $('#d-callout').hidden = true;
+  $('#d-callout').replaceChildren();
+  $('#d-actions').replaceChildren();
+  $('#d-output-head').hidden = false;
+  $('#d-autoscroll').checked = true;
+  setDrawerOutput('');
+  $('#d-out-meta').textContent = '读取中…';
+  $('#d-close').focus();
+  try {
+    const d = await api('GET', '/api/job?id=' + encodeURIComponent(id));
+    const j = d.job;
+    state.drawerJob = j;
+    renderDrawerHeader(j);
+    renderDrawerKV(j);
+    const rawOut = d.output || '';
+    setDrawerOutput(rawOut || '（没有输出）', rawOut);
+    renderDrawerActions(j);
+    if (j.status === 'queued' || j.status === 'running') startWatch(id);
+    else setLivePill('', false);
+  } catch (e) {
+    $('#d-sub').textContent = '读取失败';
+    setDrawerOutput(e.message);
+  }
+}
+
+function closeDrawer() {
+  closeWatch();
+  $('#drawer').hidden = true;
+  $('#scrim').hidden = true;
+  $('#d-token').hidden = true;
+  $('#d-token').replaceChildren();
+  state.drawerKind = '';
+  state.drawerJob = null;
+  const back = state.drawerTrigger;
+  state.drawerTrigger = null;
+  if (back && typeof back.focus === 'function' && document.contains(back)) back.focus();
+}
+
+/* ------------------------------------------------------------------ 主题 / 退出 */
+
+function paintTheme(t) {
+  document.documentElement.dataset.theme = t;
+  const btn = $('#theme');
+  if (btn) btn.replaceChildren(icon(t === 'dark' ? 'sun' : 'moon'));
+}
+
+function applyTheme(t) {
+  paintTheme(t);
+  try { localStorage.setItem('farm-theme', t); } catch { /* ignore */ }
+}
+
+function systemTheme() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function setThemeMode(mode) {
+  state.themeMode = mode === 'light' || mode === 'dark' ? mode : 'system';
+  try { localStorage.setItem('farm-theme-mode', state.themeMode); } catch { /* ignore */ }
+  const actual = state.themeMode === 'system' ? systemTheme() : state.themeMode;
+  applyTheme(actual);
+  $$('#theme-mode button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.mode === state.themeMode)));
+}
+
+async function logout() {
+  const ok = await openConfirm({
+    title: '退出登录',
+    text: '下次进入需要重新输入访问密码。',
+    confirmLabel: '退出登录',
+  });
+  if (!ok) return;
+  try { await fetch('/api/logout', { method: 'POST' }); } catch {}
+  location.replace('/login');
+}
+
+/* ------------------------------------------------------------------ 启动 */
+
+function refreshCurrent() {
+  if (state.view === 'hubs') { loadMetrics(); return loadOverview(); }
+  if (state.view === 'audit') return loadAudit(true);
+  if (state.view === 'jobs') return loadJobs(state.jobsPage);
+  if (state.view === 'settings') { loadService(); return loadOverview(); }
+  return loadOverview();
+}
+
+function bind() {
+  $$('.nav-item').forEach(b => b.addEventListener('click', (ev) => {
+    const abnormal = b.dataset.view === 'jobs' && ev.target.closest('#nav-jobs-badge');
+    setView(b.dataset.view, abnormal ? { jobFilter: 'abnormal' } : {});
+  }));
+
+  $('#refresh').addEventListener('click', refreshCurrent);
+
+  $('#dispatch-toggle').addEventListener('click', async () => {
+    const d = state.overview?.dispatch;
+    if (!d || d.state === 'draining') return;
+    if (d.state === 'on') {
+      const ok = await openConfirm({
+        title: '关闭任务分摊',
+        sub: '不再接新的池任务，已经在排队 / 运行的池任务继续跑完。',
+        items: ['定点 --node 任务不受影响', '存量池任务归零后自动变成「已关闭」', '期间可以随时重新开启'],
+        confirmLabel: '关闭分摊',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    try {
+      const st = await api('POST', '/api/dispatch', { action: d.state === 'on' ? 'off' : 'on' });
+      state.overview.dispatch = st;
+      renderDispatch();
+      toast(st.state === 'draining' ? `任务分摊关闭中，剩 ${st.queued + st.running} 个池任务` : '任务分摊已开启', 'ok');
+      await loadOverview();
+    } catch (e) {
+      toast(e.message, 'err', 5000);
+    }
+  });
+
+  $('#q').addEventListener('input', (e) => { state.q = e.target.value; renderFleet(); });
+
+  $('#fleet-filter').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    state.fleetFilter = btn.dataset.filter;
+    selectSeg('#fleet-filter', 'filter', state.fleetFilter);
+    try { localStorage.setItem('farm-fleet-filter', state.fleetFilter); } catch {}
+    renderFleet();
+  });
+
+  $('#theme').addEventListener('click', () => {
+    setThemeMode(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  $('#theme-mode').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-mode]');
+    if (btn) setThemeMode(btn.dataset.mode);
+  });
+  $('#pw-weak-jump').addEventListener('click', () => {
+    const card = $('#pw-form');
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setTimeout(() => $('#pw-old').focus(), 320);
+    }
+  });
+
+  $('#hero-anomaly-card').addEventListener('click', () => {
+    const jobs = state.metrics?.jobs || {};
+    if (!(jobs.failed || jobs.unknown)) return toast('当前没有异常任务', 'ok');
+    setView('jobs', { jobFilter: (jobs.unknown || 0) > 0 ? 'abnormal' : 'failed' });
+  });
+  $('#hero-version-card').addEventListener('click', openVersionDialog);
+  $('#fleet-update-btn').addEventListener('click', startFleetUpdate);
+  $('#version-update-btn').addEventListener('click', startFleetUpdate);
+  $('#vd-close').addEventListener('click', () => $('#version-dialog').close());
+  $('#vd-done').addEventListener('click', () => $('#version-dialog').close());
+  $('#version-copy').addEventListener('click', () => copyText($('#version-update-cmd').textContent));
+  $('#version-dialog').addEventListener('click', (e) => {
+    if (e.target === $('#version-dialog')) $('#version-dialog').close();
+  });
+
+  $('#stopped-copy').addEventListener('click', () => copyText('farm ui'));
+  $('#stopped-retry').addEventListener('click', () => location.reload());
+
+  $('#logout').addEventListener('click', logout);
+
+  $('#job-filter').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-f]');
+    if (!btn) return;
+    state.jobFilter = btn.dataset.f;
+    selectSeg('#job-filter', 'f', state.jobFilter);
+    state.jobsPage = 1;
+    clearJobSelection();
+    loadJobs(1);
+  });
+
+  $('#jobs-prev').addEventListener('click', () => { if (state.jobsPage > 1) loadJobs(state.jobsPage - 1); });
+  $('#jobs-next').addEventListener('click', () => { if (state.jobsHasMore) loadJobs(state.jobsPage + 1); });
+
+  $('#job-node').addEventListener('change', (e) => {
+    state.jobNode = e.target.value;
+    state.jobsPage = 1;
+    clearJobSelection();
+    loadJobs(1);
+  });
+  $('#job-time').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-range]');
+    if (!btn) return;
+    state.jobRange = btn.dataset.range;
+    selectSeg('#job-time', 'range', state.jobRange);
+    state.jobsPage = 1;
+    clearJobSelection();
+    loadJobs(1);
+  });
+  let jobQTimer = null;
+  $('#job-q').addEventListener('input', (e) => {
+    state.jobQ = e.target.value.trim();
+    clearTimeout(jobQTimer);
+    jobQTimer = setTimeout(() => {
+      state.jobsPage = 1;
+      clearJobSelection();
+      loadJobs(1);
+    }, 320);
+  });
+  $('#jobs-all').addEventListener('change', (e) => {
+    const on = e.target.checked;
+    state.jobs.forEach(j => { on ? state.selectedJobs.add(j.job_id) : state.selectedJobs.delete(j.job_id); });
+    $$('#jobs-body tr').forEach(tr => {
+      const cb = $('.row-check', tr);
+      if (cb) cb.checked = on;
+      tr.classList.toggle('selected', on);
+    });
+    syncJobSelectionUI();
+  });
+  $('#jobs-clear-select').addEventListener('click', clearJobSelection);
+  $('#jobs-bulk-cancel').addEventListener('click', bulkCancelJobs);
+  $('#jobs-export').addEventListener('click', exportJobsCSV);
+  $('#jobs-gc').addEventListener('click', cleanupTerminalJobs);
+
+  $('#a-refresh').addEventListener('click', () => loadAudit(true));
+  $('#a-more').addEventListener('click', () => loadAudit(false));
+  $('#a-export').addEventListener('click', exportAuditCSV);
+  $('#a-node').addEventListener('change', () => loadAudit(true));
+  $('#a-caller').addEventListener('change', () => loadAudit(true));
+  $('#a-since').addEventListener('change', () => loadAudit(true));
+  $('#a-until').addEventListener('change', () => loadAudit(true));
+  $('#a-action').addEventListener('input', () => {
+    clearTimeout(state.auditTimer);
+    state.auditTimer = setTimeout(() => loadAudit(true), 400);
+  });
+  $('#a-action').addEventListener('change', () => {
+    clearTimeout(state.auditTimer);
+    loadAudit(true);
+  });
+  $('#a-action').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    clearTimeout(state.auditTimer);
+    loadAudit(true);
+  });
+
+  $('#d-close').addEventListener('click', closeDrawer);
+  $('#scrim').addEventListener('click', closeDrawer);
+  $('#d-copy').addEventListener('click', () => copyText($('#d-out').textContent || ''));
+
+  $('#node-form').addEventListener('submit', saveNodeEditor);
+  $('#nd-strength').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-strength]');
+    if (btn) setNodeStrength(btn.dataset.strength);
+  });
+  $('#nd-pools').addEventListener('change', renderPoolPicker);
+  $('#nd-pools-all').addEventListener('click', () => setEditorPools(fleetPools()));
+  $('#nd-pools-clear').addEventListener('click', () => setEditorPools([]));
+  $('#nd-close').addEventListener('click', () => $('#node-dialog').close());
+  $('#nd-cancel').addEventListener('click', () => $('#node-dialog').close());
+  $('#node-dialog').addEventListener('click', (e) => {
+    if (e.target === $('#node-dialog')) $('#node-dialog').close();
+  });
+
+  $('#add-node').addEventListener('click', openAddNodeWizard);
+  $('#an-os').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-os]');
+    if (btn) chooseAddNodeOS(btn.dataset.os);
+  });
+  $('#an-strength').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-strength]');
+    if (btn) chooseAddNodeStrength(btn.dataset.strength);
+  });
+  $('#add-node-form').addEventListener('submit', submitAddNode);
+  $('#an-next').addEventListener('click', (e) => { e.preventDefault(); submitAddNode(); });
+  $('#an-close').addEventListener('click', () => $('#add-node-dialog').close());
+  $('#an-cancel').addEventListener('click', () => $('#add-node-dialog').close());
+  $('#an-done').addEventListener('click', () => $('#add-node-dialog').close());
+  $('#add-node-dialog').addEventListener('click', (e) => {
+    if (e.target === $('#add-node-dialog')) $('#add-node-dialog').close();
+  });
+
+  $('#fleet-retry').addEventListener('click', async () => {
+    const btn = $('#fleet-retry');
+    btn.disabled = true;
+    try {
+      await loadOverview();
+      if (state.overview) toast('已连上 hub', 'ok');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('#st-reload').addEventListener('click', reloadHubConfig);
+  $('#pw-form').addEventListener('submit', changePassword);
+  $('#hub-change').addEventListener('click', openHubChange);
+  $('#hc-os').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-os]');
+    if (!btn) return;
+    state.hubChangeOs = btn.dataset.os;
+    renderHubChange();
+  });
+  $('#hc-copy-install').addEventListener('click', () => copyText($('#hc-install-cmd').textContent));
+  $('#hc-copy-login').addEventListener('click', () => copyText($('#hc-login-cmd').textContent));
+  $('#hc-copy-ui').addEventListener('click', () => copyText('farm ui'));
+  $('#hc-close').addEventListener('click', () => $('#hub-change-dialog').close());
+  $('#hc-done').addEventListener('click', () => $('#hub-change-dialog').close());
+  $('#hub-change-dialog').addEventListener('click', (e) => {
+    if (e.target === $('#hub-change-dialog')) $('#hub-change-dialog').close();
+  });
+
+  $('#svc-start').addEventListener('click', () => serviceAction('start'));
+  $('#svc-stop').addEventListener('click', () => serviceAction('stop'));
+  $('#svc-restart').addEventListener('click', () => serviceAction('restart'));
+  $('#svc-auto').addEventListener('change', toggleAutostart);
+
+  $('#confirm-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const c = state.confirm;
+    if (!c) return;
+    if (c.requireText && $('#cf-input').value.trim() !== c.requireText) return;
+    settleConfirm(true);
+  });
+  $('#cf-input').addEventListener('input', () => {
+    const c = state.confirm;
+    $('#cf-ok').disabled = !c || (!!c.requireText && $('#cf-input').value.trim() !== c.requireText);
+  });
+  $('#cf-cancel').addEventListener('click', () => settleConfirm(false));
+  $('#cf-close').addEventListener('click', () => settleConfirm(false));
+  $('#confirm-dialog').addEventListener('cancel', (e) => { e.preventDefault(); settleConfirm(false); });
+  $('#confirm-dialog').addEventListener('click', (e) => {
+    if (e.target === $('#confirm-dialog')) settleConfirm(false);
+  });
+  $('#ver').addEventListener('click', async () => {
+    const c = state.versionCheck;
+    if (c && c.update_available && c.release_url) {
+      window.open(c.release_url, '_blank', 'noopener');
+      return;
+    }
+    await loadVersionCheck();
+    const n = state.versionCheck;
+    if (n && n.update_available && n.release_url) window.open(n.release_url, '_blank', 'noopener');
+    else if (n && n.error) toast('检查更新失败：' + n.error, 'err', 6000);
+    else toast('当前已是最新版本', 'ok');
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (document.querySelector('dialog[open]')) return;
+      if (!$('#drawer').hidden) closeDrawer();
+      return;
+    }
+    if (e.key === 'Tab' && !$('#drawer').hidden && !document.querySelector('dialog[open]')) {
+      const focusables = $$('#drawer a[href], #drawer button, #drawer input, #drawer select, #drawer textarea, #drawer [tabindex]:not([tabindex="-1"])')
+        .filter(n => !n.disabled && n.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0], last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) {
+      if (state.view === 'fleet') { e.preventDefault(); $('#q').focus(); }
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopTimer(); else startTimer();
+  });
+
+  window.addEventListener('hashchange', () => {
+    const v = location.hash.replace('#', '');
+    if (VIEW_TITLES[v] && v !== state.view) setView(v);
+  });
+}
+
+function schedulePoll(delay) {
+  if (state.timer) clearTimeout(state.timer);
+  state.timer = setTimeout(async () => {
+    state.timer = null;
+    if (document.hidden) return;
+    let ok = true;
+    if (state.view === 'fleet') {
+      ok = await loadOverview(true);
+      loadMetrics();
+    } else if (state.view === 'hubs') {
+      ok = await loadOverview(true);
+      loadMetrics();
+    } else if (state.view === 'settings') {
+      ok = await loadOverview(true);
+      loadService();
+    } else if (state.view === 'jobs') {
+      ok = await loadJobs(state.jobsPage, true);
+      loadMetrics();
+    }
+    if (ok) {
+      state.pollFailures = 0;
+      state.pollDelay = 8000;
+    } else {
+      state.pollFailures += 1;
+      state.pollDelay = state.pollFailures >= 2 ? 30000 : 16000;
+    }
+    if (!$('#stopped-screen') || $('#stopped-screen').hidden) schedulePoll(state.pollDelay);
+  }, delay);
+}
+
+function startTimer() {
+  stopTimer();
+  const stopped = $('#stopped-screen');
+  if (stopped && !stopped.hidden) return;
+  state.pollFailures = 0;
+  state.pollDelay = 8000;
+  schedulePoll(state.pollDelay);
+}
+
+function stopTimer() {
+  if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+}
+
+function bindTips() {
+  const tip = el('div', { class: 'tip', id: 'tip', role: 'tooltip' });
+  tip.hidden = true;
+  document.body.append(tip);
+  let cur = null;
+
+  const hide = () => { cur = null; tip.hidden = true; };
+  const show = (target) => {
+    if (!target || target === cur || !target.dataset.tip) return;
+    cur = target;
+    tip.textContent = target.dataset.tip;
+    tip.hidden = false;
+    const r = target.getBoundingClientRect();
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    let left = r.left + r.width / 2 - tw / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+    let top = r.top - th - 8;
+    if (top < 8) top = r.bottom + 8;
+    tip.style.left = Math.round(left) + 'px';
+    tip.style.top = Math.round(top) + 'px';
+  };
+
+  document.addEventListener('mouseover', (e) => {
+    const t = e.target.closest('[data-tip]');
+    if (t) show(t);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const t = e.target.closest('[data-tip]');
+    if (!t || t.contains(e.relatedTarget)) return;
+    hide();
+  });
+  document.addEventListener('focusin', (e) => {
+    const t = e.target.closest('[data-tip]');
+    if (t) show(t);
+  });
+  document.addEventListener('focusout', hide);
+  window.addEventListener('scroll', hide, true);
+}
+
+async function boot() {
+  const qs = new URLSearchParams(location.search).get('theme');
+  let storedMode = null;
+  try { storedMode = localStorage.getItem('farm-theme-mode'); } catch { /* ignore */ }
+  if (qs === 'dark' || qs === 'light') setThemeMode(qs);
+  else if (storedMode === 'system' || storedMode === 'light' || storedMode === 'dark') setThemeMode(storedMode);
+  else setThemeMode('system');
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => { if (state.themeMode === 'system') applyTheme(systemTheme()); };
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+  }
+  try {
+    const f = localStorage.getItem('farm-fleet-filter');
+    if (['all', 'online', 'pending', 'offline', 'pool'].includes(f)) state.fleetFilter = f;
+  } catch { /* ignore */ }
+  selectSeg('#fleet-filter', 'filter', state.fleetFilter);
+
+  bind();
+  bindTips();
+  const deep = location.hash.replace('#', '');
+  if (VIEW_TITLES[deep]) setView(deep);
+  await Promise.all([loadOverview(), loadSession()]);
+  loadVersionCheck();
+  applyReadOnly();
+  if (state.session && state.session.configured === false) {
+    showFirstRunState();
+    return;
+  }
+  loadFleetUpdate();
+  fillAuditFilters();
+  fillJobFilters();
+  loadMetrics();
+  if (state.view === 'settings') loadService();
+  startTimer();
+}
+
+boot();
