@@ -228,3 +228,18 @@ func TestDirectJobFailureCarriesRemoteOutput(t *testing.T) {
 		}
 	}
 }
+
+// 完成信号必须广播给所有等待方（收摊 goroutine + 校验主协程）。
+// 单值发送会被其中一个读走，另一个永远等不到 —— fs get --direct 因此必然超时。
+func TestOneShotGateFinishBroadcasts(t *testing.T) {
+	done := make(chan struct{})
+	g := &oneShotGate{done: done}
+	g.finish()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-done:
+		default:
+			t.Fatalf("第 %d 次等待应立刻收到完成信号（通道应已关闭）", i+1)
+		}
+	}
+}

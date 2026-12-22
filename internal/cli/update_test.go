@@ -168,3 +168,21 @@ func TestUpdateChunkSizing(t *testing.T) {
 		t.Fatalf("分片数 %d 超过上限 %d", parts, updateChunkParts)
 	}
 }
+
+// Windows 服务 ImagePath 可能带引号/参数，不同机器安装目录也不一样（如 pc1 在
+// D:\software\farm\farm.exe），必须从服务配置里取真实路径而不是写死。
+func TestParseServiceExe(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`D:\software\farm\farm.exe agent --hub https://10.144.0.1:8710 --node pc1`, `D:\software\farm\farm.exe`},
+		{`"C:\Program Files\farm\farm.exe" agent --node pc2`, `C:\Program Files\farm\farm.exe`},
+		{"  D:\\farm-work\\farm.exe\r\n", `D:\farm-work\farm.exe`},
+		{`D:\farm-work\farm.exe`, `D:\farm-work\farm.exe`},
+		{``, ``},
+		{`not-a-path`, ``},
+	}
+	for _, c := range cases {
+		if got := parseServiceExe(c.in); got != c.want {
+			t.Errorf("parseServiceExe(%q)=%q, want %q", c.in, got, c.want)
+		}
+	}
+}

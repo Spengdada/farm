@@ -452,14 +452,13 @@ func updateNode(ctx context.Context, c *Client, g globals, n protocol.NodeView, 
 	scriptName := "deploy-agent.ps1"
 	watchdog := watchdogPS1
 	watchdogName := "watchdog-agent.ps1"
-	agentExe := `D:\farm-work\farm.exe`
+	agentExe := resolveAgentExe(ctx, c, n)
 	if n.OS == "linux" {
 		bin = opts.linuxBin
 		script = deploySH
 		scriptName = "deploy-agent.sh"
 		watchdog = watchdogSH
 		watchdogName = "watchdog-agent.sh"
-		agentExe = "/usr/local/bin/farm"
 	}
 	dir := pickUpdateDir(n)
 	if dir == "" {
@@ -896,6 +895,57 @@ func waitNodeVersion(ctx context.Context, c *Client, id, want string, limit time
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// resolveAgentExe 返回节点上 agent 的真实二进制路径。Linux 固定 /usr/local/bin/farm；
+// Windows 从服务 ImagePath 读，读不到才退回 D:\farm-work\farm.exe。
+// 各机器安装位置并不统一（控制机 pc1 在 D:\software\farm\farm.exe），写死会让那台
+// 部署脚本直接报 dst missing。
+func resolveAgentExe(ctx context.Context, c *Client, n protocol.NodeView) string {
+	if n.OS != "windows" {
+		return "/usr/local/bin/farm"
+	}
+	const fallback = `D:\farm-work\farm.exe`
+	resp, err := c.Submit(ctx, protocol.SubmitRequest{
+		TargetNode: n.NodeID,
+		Kind:       protocol.KindShell,
+		Cmd:        `(Get-CimInstance Win32_Service -Filter "Name='farm-agent'").PathName`,
+		TimeoutSec: 20,
+		Priority:   5,
+	})
+	if err != nil {
+		return fallback
+	}
+	j, err := c.WaitTerminal(ctx, resp.JobID, 30*time.Second)
+	if err != nil || j.Status != protocol.Done {
+		return fallback
+	}
+	if exe := parseServiceExe(j.Summary); exe != "" {
+		return exe
+	}
+	return fallback
+}
+
+// parseServiceExe 从服务 ImagePath（可能带引号和参数）里取出可执行文件路径。
+func parseServiceExe(out string) string {
+	line := strings.TrimSpace(out)
+	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+		line = strings.TrimSpace(line[:i])
+	}
+	if line == "" {
+		return ""
+	}
+	if strings.HasPrefix(line, `"`) {
+		if i := strings.Index(line[1:], `"`); i > 0 {
+			return line[1 : 1+i]
+		}
+		return ""
+	}
+	lower := strings.ToLower(line)
+	if i := strings.Index(lower, ".exe"); i >= 0 {
+		return strings.TrimSpace(line[:i+4])
+	}
+	return ""
 }
 
 func pickUpdateDir(n protocol.NodeView) string {

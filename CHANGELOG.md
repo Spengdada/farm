@@ -1,8 +1,13 @@
 # Changelog
 
-## 1.0.1 — 2026-12-22
+## 1.0.2 — 2026-12-22
 
-安全与稳定性修复。CLI / hub / agent / 桌面端 / MCP server 统一版本号为 `1.0.1`。
+安全与稳定性修复。CLI / hub / agent / 桌面端 / MCP server 统一版本号为 `1.0.2`。
+
+### Fixed
+
+- **`farm fs get --direct` 必然超时**：一次性端点的完成信号原来用单值发送，被关闭监听的 goroutine 先读走，校验主协程永远等不到，报「节点任务完成但本机没有收到文件」；改为关闭通道广播，所有等待方都能收到。
+- **Windows 升级路径写死**：`farm update` 原来固定部署到 `D:\farm-work\farm.exe`，控制机 pc1 的 agent 实际在 `D:\software\farm\farm.exe`，部署脚本报 `dst missing`；现在先从 `farm-agent` 服务的 ImagePath 解析真实路径，读不到才回退旧默认值。
 
 ### Security
 
@@ -17,7 +22,7 @@
 
 - 旧 agent 与新 hub 混跑时 shell / tail / get / put 正常；`direct` 任务提示先升级 agent，CLI 自动回退 hub 中转。
 - 旧 `nodes.yaml` 运维密码哈希与旧 `~/.farm/cli.yaml` 指纹继续有效。
-- 升级顺序：hub（`tools/deploy-hub.sh`）→ 控制机 CLI → `farm update --target 1.0.1`。
+- 升级顺序：hub（`tools/deploy-hub.sh`）→ 控制机 CLI → `farm update --target 1.0.2`。
 
 ## 1.0.0 — 2026-12-14
 

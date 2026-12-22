@@ -25,7 +25,7 @@ import (
 
 const (
 	serverName    = "farm-mcp"
-	serverVersion = "1.0.1"
+	serverVersion = "1.0.2"
 	protoVersion  = "2025-06-18"
 )
 

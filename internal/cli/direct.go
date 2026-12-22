@@ -107,19 +107,18 @@ func directHostPort(c *Client, advertise string, port int) (string, error) {
 type oneShotGate struct {
 	state atomic.Int32
 	once  sync.Once
-	done  chan<- struct{}
+	done  chan struct{}
 }
 
 func (g *oneShotGate) acquire() bool { return g.state.CompareAndSwap(0, 1) }
 
+// finish 用 close 广播完成信号：收摊 goroutine 和等待校验的主协程都要能收到，
+// 用单值发送会被其中一个先读走，另一个永远等不到（fs get --direct 曾因此必然超时）。
 func (g *oneShotGate) finish() {
 	g.state.Store(2)
 	g.once.Do(func() {
 		if g.done != nil {
-			select {
-			case g.done <- struct{}{}:
-			default:
-			}
+			close(g.done)
 		}
 	})
 }
@@ -257,7 +256,7 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 }
 
 // oneShotFileHandler 只认带正确令牌的那一条路径，且只能成功消费一次。
-func oneShotFileHandler(path, token string, done chan<- struct{}) http.Handler {
+func oneShotFileHandler(path, token string, done chan struct{}) http.Handler {
 	gate := &oneShotGate{done: done}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/d/" + token + "/"
@@ -459,7 +458,7 @@ func finalizeDirectDownload(tmp, local string, got, want int64) error {
 }
 
 // oneShotUploadHandler 只认带正确令牌的那一条 PUT 路径，且只能消费一次。
-func oneShotUploadHandler(tmp, token string, done chan<- struct{}, got *atomic.Int64) http.Handler {
+func oneShotUploadHandler(tmp, token string, done chan struct{}, got *atomic.Int64) http.Handler {
 	gate := &oneShotGate{done: done}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/u/" + token + "/"
