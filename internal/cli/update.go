@@ -660,7 +660,7 @@ func uploadBinary(ctx context.Context, c *Client, g globals, node, osName, dir, 
 		timeout = sec
 	}
 	if fi.Size() <= updateOneShotMax {
-		return fsPut(g, node, local, remote, timeout)
+		return fsPut(g, node, local, remote, timeout, 0)
 	}
 	data, err := os.ReadFile(local)
 	if err != nil {
@@ -718,7 +718,7 @@ func uploadBinary(ctx context.Context, c *Client, g globals, node, osName, dir, 
 		part := remoteJoin(osName, dir, fmt.Sprintf("farm-%s.part.%03d", tag, i/int(chunkSize)))
 		var perr error
 		for try := 1; try <= 3; try++ {
-			perr = fsPut(g, node, name, part, timeout)
+			perr = fsPut(g, node, name, part, timeout, 0)
 			if perr == nil {
 				break
 			}
@@ -795,7 +795,7 @@ func putUpdateScript(g globals, node string, data []byte, remote string, timeout
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return fsPut(g, node, name, remote, timeout)
+	return fsPut(g, node, name, remote, timeout, 0)
 }
 
 func armUpdateWatchdog(ctx context.Context, c *Client, n protocol.NodeView, remoteWatchdog, agentExe, statusFile string) error {

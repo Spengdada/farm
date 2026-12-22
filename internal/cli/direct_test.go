@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,7 +27,7 @@ func TestOneShotFileHandler_TokenGateAndSingleUse(t *testing.T) {
 	}
 
 	done := make(chan struct{}, 1)
-	h := oneShotFileHandler(path, "tok-1234", done)
+	h := oneShotFileHandler(path, "tok-1234", done, nil, 0)
 
 	bad := []struct {
 		method, target string
@@ -78,7 +79,7 @@ func TestOneShotFileHandler_ConcurrentOnlyOneWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{}, 1)
-	h := oneShotFileHandler(path, "tok", done)
+	h := oneShotFileHandler(path, "tok", done, nil, 0)
 
 	var ok, gone atomic.Int32
 	var wg sync.WaitGroup
@@ -110,21 +111,26 @@ func TestOneShotUploadHandler_SingleUse(t *testing.T) {
 	dir := t.TempDir()
 	tmp := filepath.Join(dir, "up.tmp")
 	done := make(chan struct{}, 1)
-	var got atomic.Int64
-	h := oneShotUploadHandler(tmp, "tok-u", done, &got)
+	out := &directUploadState{}
+	h := oneShotUploadHandler(tmp, "tok-u", done, out, 0, nil, 0)
 
 	payload := bytes.Repeat([]byte("u"), 2048)
+	sum := sha256.Sum256(payload)
 	r := httptest.NewRequest("PUT", "/u/tok-u/name.bin", bytes.NewReader(payload))
+	r.Header.Set("X-Farm-Sha256", hex.EncodeToString(sum[:]))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("首次 PUT 应 200，得到 %d", w.Code)
 	}
-	if got.Load() != int64(len(payload)) {
-		t.Fatalf("字节数不对: %d", got.Load())
+	if out.bytes.Load() != int64(len(payload)) {
+		t.Fatalf("字节数不对: %d", out.bytes.Load())
 	}
 	if b, err := os.ReadFile(tmp); err != nil || !bytes.Equal(b, payload) {
 		t.Fatalf("落盘内容不对: %v", err)
+	}
+	if out.hash() != hex.EncodeToString(sum[:]) {
+		t.Fatalf("SHA-256 记录不对: %q", out.hash())
 	}
 	select {
 	case <-done:
@@ -140,8 +146,8 @@ func TestOneShotUploadHandler_SingleUse(t *testing.T) {
 	}
 	// 错误路径不能消耗机会（在另一个 handler 上验证）
 	done2 := make(chan struct{}, 1)
-	var got2 atomic.Int64
-	h2 := oneShotUploadHandler(filepath.Join(dir, "up2.tmp"), "tok-2", done2, &got2)
+	out2 := &directUploadState{}
+	h2 := oneShotUploadHandler(filepath.Join(dir, "up2.tmp"), "tok-2", done2, out2, 0, nil, 0)
 	r3 := httptest.NewRequest("PUT", "/u/wrong/name.bin", bytes.NewReader(payload))
 	w3 := httptest.NewRecorder()
 	h2.ServeHTTP(w3, r3)

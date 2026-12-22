@@ -576,6 +576,18 @@ func (a *Agent) directFetch(ctx context.Context, spec protocol.JobSpec, d *proto
 		res.Err = err.Error()
 		return res
 	}
+	if d.Size < 0 {
+		res.Err = "direct size 非法"
+		return res
+	}
+	if d.Size > protocol.DirectMaxBytes {
+		res.Err = fmt.Sprintf("direct 文件超过大小上限 %d 字节", protocol.DirectMaxBytes)
+		return res
+	}
+	limit := d.Size
+	if limit <= 0 {
+		limit = protocol.DirectMaxBytes
+	}
 	target, err := a.validateFileOperation(spec, fileOpWrite, spec.RemotePath)
 	if err != nil {
 		res.Err = err.Error()
@@ -591,6 +603,11 @@ func (a *Agent) directFetch(ctx context.Context, spec protocol.JobSpec, d *proto
 		res.Err = err.Error()
 		return res
 	}
+	if d.SHA256 == "" {
+		res.Err = "direct fetch 缺少 SHA-256，拒绝写入"
+		return res
+	}
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.URL, nil)
 	if err != nil {
 		res.Err = "构造请求失败: " + err.Error()
@@ -606,6 +623,12 @@ func (a *Agent) directFetch(ctx context.Context, spec protocol.JobSpec, d *proto
 		res.Err = fmt.Sprintf("拉取失败: 端点返回 HTTP %d", resp.StatusCode)
 		return res
 	}
+	if resp.ContentLength > limit {
+		res.Err = fmt.Sprintf("下载超过大小上限：声明 %d 字节，上限 %d 字节", resp.ContentLength, limit)
+		return res
+	}
+	// 目标目录里上一次崩溃遗留的 .farm-put-* 在此顺手清掉（超过 24h 才动）。
+	recoverDir(a, dir)
 	// 临时文件放目标目录，复用 .farm-put-* 前缀以便崩溃残留被 recoverDir 回收。
 	tmp, err := os.CreateTemp(dir, ".farm-put-*")
 	if err != nil {
@@ -621,10 +644,15 @@ func (a *Agent) directFetch(ctx context.Context, spec protocol.JobSpec, d *proto
 	}()
 
 	h := sha256.New()
-	n, cerr := io.Copy(io.MultiWriter(tmp, h), resp.Body)
+	n, cerr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, limit+1))
 	if cerr != nil {
 		_ = tmp.Close()
 		res.Err = "下载中断: " + cerr.Error()
+		return res
+	}
+	if n > limit {
+		_ = tmp.Close()
+		res.Err = fmt.Sprintf("下载超过大小上限：已读超过 %d 字节（上限 %d）", n, limit)
 		return res
 	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
@@ -637,13 +665,11 @@ func (a *Agent) directFetch(ctx context.Context, spec protocol.JobSpec, d *proto
 		res.Err = fmt.Sprintf("字节数不符：期望 %d，实际 %d", d.Size, n)
 		return res
 	}
-	if d.SHA256 != "" {
-		want := strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(strings.TrimSpace(d.SHA256)))
-		if got := hex.EncodeToString(h.Sum(nil)); got != want {
-			_ = tmp.Close()
-			res.Err = fmt.Sprintf("SHA-256 不符：期望 %s，实际 %s", want, got)
-			return res
-		}
+	want := strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(strings.TrimSpace(d.SHA256)))
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		_ = tmp.Close()
+		res.Err = fmt.Sprintf("SHA-256 不符：期望 %s，实际 %s", want, got)
+		return res
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
@@ -691,11 +717,32 @@ func (a *Agent) directSend(ctx context.Context, spec protocol.JobSpec, d *protoc
 		res.Err = fmt.Sprintf("远端文件大小与预期不一致：期望 %d，实际 %d", d.Size, fi.Size())
 		return res
 	}
+	if fi.Size() > protocol.DirectMaxBytes {
+		res.Err = fmt.Sprintf("direct 文件超过大小上限 %d 字节", protocol.DirectMaxBytes)
+		return res
+	}
+	// 发送端先算源文件 SHA-256。接收端边写边算并用 X-Farm-Sha256 比对，
+	// 保证“传输完成”的同时大小和摘要都一致。
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		res.Err = "计算源文件 SHA-256 失败: " + err.Error()
+		return res
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if d.SHA256 != "" && !strings.EqualFold(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(d.SHA256), ":", ""), " ", ""), sum) {
+		res.Err = "源文件 SHA-256 与预期不一致"
+		return res
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		res.Err = "重绕文件失败: " + err.Error()
+		return res
+	}
 	client, err := directHTTPClient(d.TLSFingerprint)
 	if err != nil {
 		res.Err = err.Error()
 		return res
 	}
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, d.URL, f)
 	if err != nil {
 		res.Err = "构造请求失败: " + err.Error()
@@ -703,15 +750,25 @@ func (a *Agent) directSend(ctx context.Context, spec protocol.JobSpec, d *protoc
 	}
 	req.ContentLength = fi.Size()
 	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Farm-Sha256", sum)
 	resp, err := client.Do(req)
 	if err != nil {
 		res.Err = "推送失败: " + err.Error()
 		return res
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		res.Err = fmt.Sprintf("推送失败: 端点返回 HTTP %d", resp.StatusCode)
+		detail := strings.TrimSpace(string(body))
+		if detail != "" {
+			res.Err = fmt.Sprintf("推送失败: 端点返回 HTTP %d: %s", resp.StatusCode, detail)
+		} else {
+			res.Err = fmt.Sprintf("推送失败: 端点返回 HTTP %d", resp.StatusCode)
+		}
+		return res
+	}
+	if got := strings.TrimSpace(resp.Header.Get("X-Farm-Sha256")); got != "" && !strings.EqualFold(got, sum) {
+		res.Err = fmt.Sprintf("推送失败：接收端回报的 SHA-256 不一致（期望 %s，回报 %s）", sum, got)
 		return res
 	}
 	res.Status = protocol.Done
@@ -1041,6 +1098,7 @@ func (a *Agent) uploadGetHTTP(ctx context.Context, jobID, path string) (int64, b
 			continue
 		}
 		client := &http.Client{Transport: &http.Transport{TLSClientConfig: d.TLSClientConfig, Proxy: nil}}
+		defer client.CloseIdleConnections()
 		f, fi, oerr := openCheckedRegular(path)
 		if oerr != nil {
 			return 0, false

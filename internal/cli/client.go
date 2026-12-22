@@ -980,7 +980,7 @@ func (c *Client) FetchLog(ctx context.Context, id string) (string, error) {
 
 // UploadBlob 把本地文件推给 hub，供 put 任务使用。
 // 同时声明 SHA-256，hub 校验不通过会拒绝落定，避免把坏文件当成功。
-func (c *Client) UploadBlob(ctx context.Context, jobID, localPath string) (int64, error) {
+func (c *Client) UploadBlob(ctx context.Context, jobID, localPath string, prog *transferProgress, rate int64) (int64, error) {
 	sum, err := fileSHA256(localPath)
 	if err != nil {
 		return 0, err
@@ -995,7 +995,10 @@ func (c *Client) UploadBlob(ctx context.Context, jobID, localPath string) (int64
 			_ = f.Close()
 			return nil, 0, err
 		}
-		return f, fi.Size(), nil
+		var rd io.Reader = f
+		rd = wrapRateLimitReader(rd, rate)
+		rd = wrapProgressReader(rd, prog)
+		return rd, fi.Size(), nil
 	})
 	resp, err := c.send(ctx, http.MethodPost, "/v1/blob/"+url.PathEscape(jobID),
 		map[string]string{
@@ -1032,7 +1035,7 @@ func fileSHA256(path string) (string, error) {
 }
 
 // DownloadBlob 把 hub 上的结果文件取回本地。
-func (c *Client) DownloadBlob(ctx context.Context, jobID, localPath string) (int64, error) {
+func (c *Client) DownloadBlob(ctx context.Context, jobID, localPath string, prog *transferProgress, rate int64) (int64, error) {
 	resp, err := c.send(ctx, http.MethodGet, "/v1/blob/"+url.PathEscape(jobID), nil, nil)
 	if err != nil {
 		return 0, err
@@ -1052,7 +1055,9 @@ func (c *Client) DownloadBlob(ctx context.Context, jobID, localPath string) (int
 		return 0, err
 	}
 	defer f.Close()
-	return io.Copy(f, resp.Body)
+	prog.setTotal(resp.ContentLength)
+	rd := wrapRateLimitReader(wrapProgressReader(resp.Body, prog), rate)
+	return io.Copy(f, rd)
 }
 
 // KitSpec 取一台机器的安装身份（/kit?bare=1）。

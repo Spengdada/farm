@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -241,11 +242,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		if fails >= len(hubs) {
 			// 一圈都没连上：睡一觉，重读配置后从头再来。
-			a.log.Warn("所有 hub 都连不上，退避后再试", "backoff", backoff)
+			wait := jitteredBackoff(backoff)
+			a.log.Warn("所有 hub 都连不上，退避后再试", "backoff", wait)
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(backoff):
+			case <-time.After(wait):
 			}
 			if backoff *= 2; backoff > maxBackoff {
 				backoff = maxBackoff
@@ -271,7 +273,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				select {
 				case <-ctx.Done():
 					return nil
-				case <-time.After(time.Second):
+				case <-time.After(jitteredBackoff(time.Second)):
 				}
 			}
 			continue
@@ -280,6 +282,19 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.log.Warn("hub 连不上，换下一个", "hub", url, "err", err,
 			"tried", fails, "of", len(hubs))
 	}
+}
+
+// jitteredBackoff 给指数退避加 ±25% 的随机抖动，避免一批 agent
+// 在 hub 重启后同一秒整齐重连（惊群），也避免固定频率无限重试。
+func jitteredBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	quarter := d / 4
+	if quarter <= 0 {
+		return d
+	}
+	return d - quarter + time.Duration(rand.Int64N(int64(2*quarter)+1))
 }
 
 func (a *Agent) dialer(fp string) (websocket.Dialer, error) {

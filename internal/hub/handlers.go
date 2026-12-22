@@ -45,6 +45,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
+		s.applyLive(&nodes[i])
 		seen[nodes[i].NodeID] = struct{}{}
 		nodes[i].Alias = nc.Alias
 		nodes[i].Pools = nc.Pools
@@ -175,6 +176,9 @@ func validateDirectSpec(d *protocol.DirectSpec, remotePath string) error {
 		if d.Size < 0 {
 			return errors.New("direct size 非法")
 		}
+		if d.Size > protocol.DirectMaxBytes {
+			return fmt.Errorf("direct 文件超过大小上限 %d 字节", protocol.DirectMaxBytes)
+		}
 		if d.SHA256 != "" && !validHex64(d.SHA256) {
 			return errors.New("direct sha256 非法")
 		}
@@ -270,7 +274,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	// 真正的派发要等 agent 连上来，dispatch 会再查一次。
 	caps := protocol.BaselineCaps()
 	version := ""
-	view, verr := s.store.GetNode(r.Context(), target)
+	view, verr := s.getNodeView(r.Context(), target)
 	switch {
 	case verr == nil:
 		if len(view.Caps) > 0 {
@@ -359,7 +363,7 @@ func (s *Server) pickTarget(r *http.Request, req protocol.SubmitRequest) (string
 		if !ok {
 			return "", nil, "未知节点 " + req.TargetNode
 		}
-		view, err := s.store.GetNode(r.Context(), req.TargetNode)
+		view, err := s.getNodeView(r.Context(), req.TargetNode)
 		if err == nil {
 			switch view.AdminState.OrDefault() {
 			case protocol.AdminDisabled:
@@ -402,7 +406,7 @@ func (s *Server) pickTarget(r *http.Request, req protocol.SubmitRequest) (string
 		if !ok {
 			continue
 		}
-		view, err := s.store.GetNode(r.Context(), m)
+		view, err := s.getNodeView(r.Context(), m)
 		if err != nil {
 			reasons = append(reasons, m+":未上报")
 			continue

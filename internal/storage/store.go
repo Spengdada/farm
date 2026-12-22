@@ -284,6 +284,24 @@ func (s *Store) SetConn(ctx context.Context, nodeID string, st ConnStatus) error
 	})
 }
 
+// MarkAllNodesOffline 在 hub 启动时把上次进程遗留的 ONLINE 全部改回 OFFLINE。
+// conn_status 是「客观连接事实」，进程重启后旧连接已经不存在，不能继续显示在线；
+// 每个 agent 重连的 Hello 会通过 UpsertNode 把状态写回 ONLINE。
+func (s *Store) MarkAllNodesOffline(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.write(ctx, func(ctx context.Context, db *sql.DB) error {
+		res, err := db.ExecContext(ctx,
+			`UPDATE nodes SET conn_status=?, eligible=0, updated_at=? WHERE conn_status<>?`,
+			string(Offline), ms(time.Now()), string(Offline))
+		if err != nil {
+			return err
+		}
+		n, _ = res.RowsAffected()
+		return nil
+	})
+	return n, err
+}
+
 // SetAdminState 改管理意图。心跳不会碰这一列。
 func (s *Store) SetAdminState(ctx context.Context, nodeID string, st AdminState) error {
 	return s.write(ctx, func(ctx context.Context, db *sql.DB) error {

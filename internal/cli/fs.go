@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -19,6 +20,14 @@ const directAutoMin = 2 << 20
 // hub 的中转区默认只有 4 GB（BlobsMaxMB），3 GB 的文件回退一次就把库撑满，
 // 还会白等十几分钟，所以超过这个尺寸直接报错。
 const directHubFallbackMax = 1 << 30
+
+// cancelJobNow 用独立短超时上下文撤任务：用户 Ctrl+C 后原 ctx 已经取消，
+// 拿它去调 Cancel 只会立刻失败，任务还会在 agent 上继续跑。
+func cancelJobNow(c *Client, jobID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return c.Cancel(ctx, jobID)
+}
 
 // sortNodes 让 ls 输出稳定：在线的排前面，同状态按名字。
 func sortNodes(ns []protocol.NodeView) {
@@ -45,12 +54,17 @@ func cmdFs(args []string) error {
 	direct := fs.Bool("direct", false, "强制直连（不走 hub 中转）：本机起一次性 HTTP 端点，节点主动来传")
 	noDirect := fs.Bool("no-direct", false, "禁用直连，强制走 hub 中转")
 	advertise := fs.String("advertise", "", "direct 模式下节点访问本机的地址（IP 或 IP:端口），默认自动推算")
+	limitStr := fs.String("limit", "", "传输限速，如 5MB / 10MB/s；不写=不限")
 	parseArgs(fs, rest)
 
 	if *node == "" || fs.NArg() < 2 {
 		return fmt.Errorf("用法：farm fs get|put --node <名字> <源> <目的>")
 	}
 	a, b := fs.Arg(0), fs.Arg(1)
+	rate, rerr := parseRateLimit(*limitStr)
+	if rerr != nil {
+		return rerr
+	}
 
 	switch action {
 	case "get":
@@ -63,7 +77,7 @@ func cmdFs(args []string) error {
 			if err != nil {
 				return err
 			}
-			derr := fsGetDirect(g, c, *node, a, b, *advertise, *timeout)
+			derr := fsGetDirect(g, c, *node, a, b, *advertise, *timeout, rate)
 			if derr == nil {
 				return nil
 			}
@@ -72,7 +86,7 @@ func cmdFs(args []string) error {
 			}
 			fmt.Fprintf(os.Stderr, "%v\n回退 hub 中转。\n", derr)
 		}
-		return fsGet(g, *node, a, b, *timeout)
+		return fsGet(g, *node, a, b, *timeout, rate)
 	case "put":
 		// 本地 → 远端
 		fi, statErr := os.Stat(a)
@@ -82,7 +96,7 @@ func cmdFs(args []string) error {
 			if err != nil {
 				return err
 			}
-			derr := fsPutDirect(g, c, *node, a, b, *advertise, *timeout)
+			derr := fsPutDirect(g, c, *node, a, b, *advertise, *timeout, rate)
 			if derr == nil {
 				return nil
 			}
@@ -95,13 +109,13 @@ func cmdFs(args []string) error {
 			}
 			fmt.Fprintf(os.Stderr, "%v\n回退 hub 中转。\n", derr)
 		}
-		return fsPut(g, *node, a, b, *timeout)
+		return fsPut(g, *node, a, b, *timeout, rate)
 	default:
 		return fmt.Errorf("fs 只支持 get 和 put，收到 %q", action)
 	}
 }
 
-func fsGet(g globals, node, remote, local string, timeout int) error {
+func fsGet(g globals, node, remote, local string, timeout int, rate int64) error {
 	if fi, err := os.Stat(local); err == nil && fi.IsDir() {
 		local = filepath.Join(local, filepath.Base(remote))
 	}
@@ -128,6 +142,10 @@ func fsGet(g globals, node, remote, local string, timeout int) error {
 	}
 	j, err := c.WaitTerminal(ctx, resp.JobID, time.Duration(timeout)*time.Second+30*time.Second)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = cancelJobNow(c, resp.JobID)
+			return fmt.Errorf("已取消：已请求 hub 撤销任务 %s（%v）", resp.JobID, err)
+		}
 		return err
 	}
 	if j.Status != protocol.Done {
@@ -137,7 +155,9 @@ func fsGet(g globals, node, remote, local string, timeout int) error {
 		}
 		return &exitError{code: j.ExitCode, msg: "取文件失败"}
 	}
-	n, err := c.DownloadBlob(ctx, resp.JobID, local)
+	prog := newTransferProgress("下载", 0, g.json)
+	defer prog.finish()
+	n, err := c.DownloadBlob(ctx, resp.JobID, local, prog, rate)
 	if err != nil {
 		return err
 	}
@@ -150,7 +170,7 @@ func fsGet(g globals, node, remote, local string, timeout int) error {
 	return nil
 }
 
-func fsPut(g globals, node, local, remote string, timeout int) error {
+func fsPut(g globals, node, local, remote string, timeout int, rate int64) error {
 	fi, err := os.Stat(local)
 	if err != nil {
 		return fmt.Errorf("本地文件不可读: %w", err)
@@ -181,12 +201,18 @@ func fsPut(g globals, node, local, remote string, timeout int) error {
 	if err != nil {
 		return err
 	}
-	if _, err := c.UploadBlob(ctx, resp.JobID, local); err != nil {
-		_ = c.Cancel(ctx, resp.JobID)
+	prog := newTransferProgress("上传", fi.Size(), g.json)
+	defer prog.finish()
+	if _, err := c.UploadBlob(ctx, resp.JobID, local, prog, rate); err != nil {
+		_ = cancelJobNow(c, resp.JobID)
 		return fmt.Errorf("上传失败: %w", err)
 	}
 	j, err := c.WaitTerminal(ctx, resp.JobID, time.Duration(timeout)*time.Second+30*time.Second)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = cancelJobNow(c, resp.JobID)
+			return fmt.Errorf("已取消：已请求 hub 撤销任务 %s（%v）", resp.JobID, err)
+		}
 		return err
 	}
 	if j.Status != protocol.Done {

@@ -45,7 +45,7 @@ queued ──claim──▶ running ──exit 0──▶ done
 
 - WebSocket over TLS，Bearer 令牌每节点一个；帧上限 8 MB，文件分片 256 KB。
 - 心跳 15 s；hub 每 25 s 发 WS ping；读超时 90 s 由 pong 续期。
-- 文件传输双路：≥2 MB 默认 P2P 直连（CLI 起一次性 HTTP 端点、远端主动拉/推，两边都不用开入站），25 s 连不上回退 hub 的 `blob` 中转；`--no-direct` 强制走 hub。
+- 文件传输双路：≥2 MB 默认 P2P 直连（CLI 起一次性 HTTPS 端点、远端主动拉/推，两边都不用开入站；接收端按声明大小限读 + SHA-256 校验），25 s 连不上回退 hub 的 `blob` 中转；`--no-direct` 强制走 hub。`--limit 5MB` 可限速。
 
 ## 权限分层
 

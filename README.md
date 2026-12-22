@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.2-2F7BF6?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-1.0.3-2F7BF6?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/Windows%20%7C%20Linux-111827?style=flat-square">
   <img alt="Single binary" src="https://img.shields.io/badge/single%20binary-~15%20MB-16A34A?style=flat-square">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-16%20tools-8B5CF6?style=flat-square">
@@ -134,7 +134,7 @@ Linux 填 `/path/to/farm-mcp`。`farm` 不在 `farm-mcp` 同目录时，加 `"en
 ## 能做什么
 
 - **远程执行**：`farm run` 到指定设备或整个池，输出实时回传并进审计。
-- **文件传输**：`farm fs put/get` 默认 P2P 直连，25 秒连不上自动回退 hub。
+- **文件传输**：`farm fs put/get` 默认 P2P 直连（进度/速度显示，`--limit 5MB` 限速），25 秒连不上自动回退 hub。
 - **批量调度**：`farm batch` / `--pool` 按设备池空闲槽位自动分摊。
 - **浏览器面板**：`farm ui` 管理设备、任务、记录和设置，只监听本机回环。
 - **断网不丢结果**：agent 掉线时结果先落盘，重连后补交。
@@ -184,4 +184,4 @@ tools/             安装、部署脚本
 
 ## 状态
 
-1.0.2：单 hub、Windows / Linux agent、浏览器面板、安装包生成、调度与优先级、审计与脱敏、MCP server。发布记录见 [CHANGELOG.md](CHANGELOG.md)。
+1.0.3：单 hub、Windows / Linux agent、浏览器面板、安装包生成、调度与优先级、审计与脱敏、MCP server。发布记录见 [CHANGELOG.md](CHANGELOG.md)。

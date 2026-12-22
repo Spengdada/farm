@@ -488,3 +488,29 @@ func TestListAuditFilterAndPrune(t *testing.T) {
 		t.Fatalf("第二页: %v %+v", err, next)
 	}
 }
+
+func TestMarkAllNodesOfflineOnHubStart(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTest(t)
+	for _, id := range []string{"n1", "n2"} {
+		if err := st.UpsertNode(ctx, protocol.NodeView{NodeID: id, Hostname: id, OS: "linux"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := st.MarkAllNodesOffline(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("应把 2 台在线节点标离线，实际 n=%d err=%v", n, err)
+	}
+	nodes, err := st.ListNodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range nodes {
+		if v.ConnStatus != protocol.Offline {
+			t.Fatalf("节点 %s 应为 OFFLINE，实际 %s", v.NodeID, v.ConnStatus)
+		}
+	}
+	if n, _ := st.MarkAllNodesOffline(ctx); n != 0 {
+		t.Fatalf("幂等重复调用不应再改行，实际 %d", n)
+	}
+}

@@ -295,6 +295,11 @@ type DirectSpec struct {
 	Size           int64    `json:"size,omitempty"`
 }
 
+// DirectMaxBytes 是单次直连文件传输的硬上限（16 GiB）。
+// 它只是防止异常传输占满磁盘的护栏：声明了大小就按声明值精确限制，
+// 没声明大小（旧调用方/stat 失败）时最多读这么多。
+const DirectMaxBytes int64 = 16 << 30
+
 // JobSpec 是派活的全部信息。agent 收到后按 attempt + LeaseToken 做防覆盖。
 type JobSpec struct {
 	JobID   string  `json:"job_id"`

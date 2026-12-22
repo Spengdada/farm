@@ -1,4 +1,4 @@
-<h1 align="center">Farm 1.0.2</h1>
+<h1 align="center">Farm 1.0.3</h1>
 
 <p align="center">
   <strong>一台电脑 + 一个 AI，控制你加入的所有设备。</strong><br>
@@ -11,30 +11,30 @@
 
 | 文件 | 适用 |
 | --- | --- |
-| [`farm-linux-amd64`](https://github.com/Spengdada/farm/releases/download/v1.0.2/farm-linux-amd64) | Linux x86_64 |
-| [`farm-linux-arm64`](https://github.com/Spengdada/farm/releases/download/v1.0.2/farm-linux-arm64) | Linux ARM64 |
-| [`farm-windows-amd64.exe`](https://github.com/Spengdada/farm/releases/download/v1.0.2/farm-windows-amd64.exe) | Windows x86_64 |
-| [`farm-mcp-linux-amd64`](https://github.com/Spengdada/farm/releases/download/v1.0.2/farm-mcp-linux-amd64) | MCP server · Linux |
-| [`farm-mcp-windows-amd64.exe`](https://github.com/Spengdada/farm/releases/download/v1.0.2/farm-mcp-windows-amd64.exe) | MCP server · Windows |
-| [`install-hub.sh`](https://github.com/Spengdada/farm/releases/download/v1.0.2/install-hub.sh) | Linux 一键安装 hub |
-| [`install-hub.ps1`](https://github.com/Spengdada/farm/releases/download/v1.0.2/install-hub.ps1) | Windows 一键安装 hub（管理员 PowerShell） |
-| [`SHA256SUMS`](https://github.com/Spengdada/farm/releases/download/v1.0.2/SHA256SUMS) | 校验 |
+| [`farm-linux-amd64`](https://github.com/Spengdada/farm/releases/download/v1.0.3/farm-linux-amd64) | Linux x86_64 |
+| [`farm-linux-arm64`](https://github.com/Spengdada/farm/releases/download/v1.0.3/farm-linux-arm64) | Linux ARM64 |
+| [`farm-windows-amd64.exe`](https://github.com/Spengdada/farm/releases/download/v1.0.3/farm-windows-amd64.exe) | Windows x86_64 |
+| [`farm-mcp-linux-amd64`](https://github.com/Spengdada/farm/releases/download/v1.0.3/farm-mcp-linux-amd64) | MCP server · Linux |
+| [`farm-mcp-windows-amd64.exe`](https://github.com/Spengdada/farm/releases/download/v1.0.3/farm-mcp-windows-amd64.exe) | MCP server · Windows |
+| [`install-hub.sh`](https://github.com/Spengdada/farm/releases/download/v1.0.3/install-hub.sh) | Linux 一键安装 hub |
+| [`install-hub.ps1`](https://github.com/Spengdada/farm/releases/download/v1.0.3/install-hub.ps1) | Windows 一键安装 hub（管理员 PowerShell） |
+| [`SHA256SUMS`](https://github.com/Spengdada/farm/releases/download/v1.0.3/SHA256SUMS) | 校验 |
 
-### 本次修复（安全与稳定性）
+### 本次修复（稳定性与文件传输）
 
-- **登录先验指纹再发令牌**：`farm login` 先做匿名 TLS 握手计算证书指纹，与 `--fp` 比对或交互核对后才创建钉死指纹的客户端；已保存指纹后证书变化默认拒绝。
-- **Direct 传输重构**：直连文件传输改为结构化 `direct` 任务，用户路径不再拼进 PowerShell；Agent 统一做真实路径 / 符号链接 / Junction 校验，未配置 `allowed_dirs` 一律禁止文件读写；直连链路改为临时 HTTPS + 证书指纹钉死 + 一次性令牌原子消费。
-- **运维密码与认证限速**：密码改用 Argon2id 存储（最低 6 位，旧哈希登录成功后自动升级）；失败按来源 IP 限速（每分钟 5 次 → 429）；节点增删改、安装包、重载等高危接口只认管理令牌。
-- **Agent 强制校验 Hub 指纹**：无合法 `--fp` 启动失败，仅显式 `--insecure` 可临时调试。
-- **上传校验**：Blob 上传检测超限、校验 SHA-256、唯一临时文件并原子提交，失败不留半截文件。
-- **安装器与发布**：`install-hub.sh` 与 kit 安装包强制 `SHA256SUMS` 校验；CI 漏洞扫描失败阻断发布。
-- **`farm fs get --direct` 超时**：一次性端点完成信号改为关闭通道广播，不再被监听收摊 goroutine 抢走。
-- **Windows 升级路径**：`farm update` 从 `farm-agent` 服务 ImagePath 解析真实二进制路径（如控制机 `D://software//farm//farm.exe`），不再写死 `D://farm-work//farm.exe`。
+- **Direct 接收端大小限制**：上传/下载两端都按实际读取字节限制（`LimitReader(max+1)`），不依赖 `Content-Length`；超限立即停止、删临时文件并返回 413 或明确失败原因。
+- **Direct 双端 SHA-256 统一校验**：Agent 推送前计算源文件摘要并带 `X-Farm-Sha256`，CLI 边写边算并比对；校验通过才原子改名，失败 422 并删除临时文件。
+- **临时文件清理**：失败、取消和崩溃遗留都会有对应清理；24h 以上的 CLI 直传残留会在下次传输前清掉，不碰进行中的文件。
+- **Agent 断线重连**：指数退避加入 ±25% 随机抖动，连接成功后重置间隔。
+- **Hub 重启状态**：启动时把上次遗留的 ONLINE 标回 OFFLINE，等 agent 重连恢复，不再假在线。
+- **心跳降写入**：心跳仍 15 秒一次，但 `last_seen`/指标先记内存，只在明显变化或满 60 秒时写库。
+- **文件传输反馈**：`farm fs get/put` 显示进度、已传大小、实时速度；新增 `--limit 5MB` 简单限速；Ctrl+C 会请求 hub 撤销任务；错误带接收端响应正文。
+- **连接回收**：Agent 的直连与 blob HTTP 客户端结束后关闭空闲连接。
 
 ### 兼容与升级
 
-- 先升 hub（`tools/deploy-hub.sh`），再换控制机 `farm`，最后 `farm update --target 1.0.2` 滚动升级 agent。
-- 新旧混跑：旧 agent 上 shell / tail / get / put 正常，`direct` 任务会提示先升级并自动回退 hub 中转。
+- 先升 hub（`tools/deploy-hub.sh`），再换控制机 `farm`，最后 `farm update --target 1.0.3` 滚动升级 agent。
+- 旧版 agent 的 `fs get --direct` 不带 SHA-256 响应头：新 CLI 会拒绝并自动回退 hub 中转（`--direct` 则报错）。
 - 旧 `nodes.yaml` 的运维密码哈希与旧 `~/.farm/cli.yaml` 指纹继续有效。
 
 ### 开始使用

@@ -60,6 +60,10 @@ type Server struct {
 
 	// authLimit 对运维密码的在线猜测按来源 IP 限速。
 	authLimit *authLimiter
+
+	// live 是心跳的内存态：15s 一次的心跳不每次都写库，读视图时用这里的 seen/指标。
+	liveMu sync.Mutex
+	live   map[string]*agentLiveness
 }
 
 // New 组装 hub。
@@ -87,6 +91,7 @@ func New(cfg *Config, store *storage.Store, log *slog.Logger) (*Server, error) {
 		blob:         blob,
 		outRedactors: make(map[string]*redact.Stream),
 		authLimit:    newAuthLimiter(),
+		live:         make(map[string]*agentLiveness),
 	}
 	s.cfg.Store(cfg)
 	return s, nil
@@ -153,6 +158,13 @@ func (s *Server) Run(ctx context.Context) error {
 		"schema_version", 2,
 		"db", filepath.Join(s.config().StateDir, "farm.db"))
 
+	// 上一次进程留下的 ONLINE 是旧连接的事实，重启后已不成立；先标离线，
+	// 等各 agent 重连的 Hello 逐个恢复。否则在第一次心跳前会短暂「假在线」。
+	if n, err := s.store.MarkAllNodesOffline(ctx); err != nil {
+		s.log.Warn("启动时重置节点连接状态失败", "err", err)
+	} else if n > 0 {
+		s.log.Info("已把上次遗留的在线节点标为离线，等待 agent 重连", "nodes", n)
+	}
 	// 升级前登记、却从没连过的节点先补登记时间，之后才轮到清扫判定。
 	s.backfillPending(ctx)
 	// 启动先扫一遍：上次崩溃留下的 running 可能永远不会有人来认领。
@@ -429,6 +441,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.UpsertNode(ctx, nodeView); err != nil {
 		s.log.Error("写节点画像失败", "node", nc.ID, "err", err)
 	}
+	s.forgetLive(nc.ID)
 	s.setAgent(a)
 	// 对账：把 hub 认为正在跑、agent 也还在跑的任务留下；agent 已经丢了的要标 unknown。
 	if err := s.reconcile(ctx, a, hello); err != nil {
@@ -515,7 +528,7 @@ func (s *Server) onAgentMessage(ctx context.Context, a *agentConn, env *protocol
 		}
 		// 心跳只写指标。admin_state 归管理端点，conn_status 归连接生命周期。
 		elig := s.eligibleForAnyPool(nc, hb.Metrics)
-		return s.store.UpdateMetrics(ctx, a.nodeID, hb.Metrics, elig)
+		return s.noteHeartbeat(ctx, a.nodeID, hb.Metrics, elig)
 
 	case protocol.TypeResult:
 		var res protocol.JobResult
@@ -808,7 +821,7 @@ func (s *Server) dispatch(nodeID string) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		view, err := s.store.GetNode(ctx, nodeID)
+		view, err := s.getNodeView(ctx, nodeID)
 		if err != nil {
 			cancel()
 			return

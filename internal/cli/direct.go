@@ -36,6 +36,62 @@ const directServeTTL = 10 * time.Minute
 // 任何一个请求打进来，就认定直连不可达，关掉监听让客户端立刻失败，然后回退 hub。
 const directConnectGate = 25 * time.Second
 
+// directTempTTL 是 CLI 侧直传临时文件的保留时间。比这更久的一定是崩溃/强杀遗留，
+// 启动新的传输前顺手清掉；正在进行的传输文件 mtime 很新，不会被误删。
+const directTempTTL = 24 * time.Hour
+
+// directUploadState 是上传 handler 与等待协程之间共享的一次性结果。
+type directUploadState struct {
+	bytes  atomic.Int64
+	sha256 atomic.Value // string，接收过程中算出的 SHA-256
+	want   atomic.Value // string，发送端在 X-Farm-Sha256 里声明的摘要
+}
+
+func (s *directUploadState) hash() string {
+	v, _ := s.sha256.Load().(string)
+	return v
+}
+
+func (s *directUploadState) expected() string {
+	v, _ := s.want.Load().(string)
+	return v
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// directRecvLimit 返回接收端实际允许读取的最大字节数。有声明按声明值，
+// 没有声明才退到硬上限；两者都不能超过协议层的 DirectMaxBytes。
+func directRecvLimit(declared int64) int64 {
+	if declared > 0 && declared <= protocol.DirectMaxBytes {
+		return declared
+	}
+	return protocol.DirectMaxBytes
+}
+
+// cleanupStaleDirectTemps 删掉目标目录里超过 directTempTTL 的
+// `<name>.farm.tmp.<token>` 残留。只按 mtime 判断，不碰新文件——并发传输安全。
+func cleanupStaleDirectTemps(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-directTempTTL)
+	for _, e := range entries {
+		if e.IsDir() || !strings.Contains(e.Name(), ".farm.tmp.") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
 // serveTTL 按体积放大一次性服务的存活时间，最少 directServeTTL。
 func serveTTL(size int64) time.Duration {
 	// 1 MB ≈ 0.34 s（3 MB/s），再留 5 分钟余量；上限 6 小时。
@@ -128,7 +184,7 @@ func (g *oneShotGate) finish() {
 // 本机起一次性 HTTPS 端点（临时自签证书 + 随机路径令牌），通过结构化 direct 任务
 // 把 URL、证书指纹、摘要和远端路径交给节点；节点在本机做路径终审后直连拉取。
 // 远端路径不进入任何 shell 命令字符串，节点也不需要 curl / PowerShell。
-func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, timeout int) error {
+func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, timeout int, rate int64) error {
 	fi, err := os.Stat(local)
 	if err != nil {
 		return fmt.Errorf("本地文件不可读: %w", err)
@@ -136,6 +192,11 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 	if fi.IsDir() {
 		return fmt.Errorf("direct 只支持单文件")
 	}
+	if fi.Size() > protocol.DirectMaxBytes {
+		return fmt.Errorf("direct 单文件上限 %d 字节，当前文件 %d 字节", protocol.DirectMaxBytes, fi.Size())
+	}
+	prog := newTransferProgress("上传", fi.Size(), g.json)
+	defer prog.finish()
 	_, dirs, err := nodeInfo(c, node)
 	if err != nil {
 		return err
@@ -177,7 +238,7 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 		MinVersion:   tls.VersionTLS12,
 	})
 	srv := &http.Server{
-		Handler:           withStartSignal(oneShotFileHandler(local, token, done), started),
+		Handler:           withStartSignal(oneShotFileHandler(local, token, done, prog, rate), started),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() { _ = srv.Serve(tlsLn) }()
@@ -230,6 +291,10 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 	}
 	j, err := c.WaitTerminal(ctx, resp.JobID, time.Duration(eff)*time.Second+30*time.Second)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = cancelJobNow(c, resp.JobID)
+			return fmt.Errorf("直连推文件已取消：已请求 hub 撤销任务 %s（%v）", resp.JobID, err)
+		}
 		return fmt.Errorf("直连推文件失败：等待节点任务 %s 结束超时/中断：%w（完整日志在节点上，任务号 %s）", resp.JobID, err, resp.JobID)
 	}
 	if j.Status != protocol.Done {
@@ -256,7 +321,7 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 }
 
 // oneShotFileHandler 只认带正确令牌的那一条路径，且只能成功消费一次。
-func oneShotFileHandler(path, token string, done chan struct{}) http.Handler {
+func oneShotFileHandler(path, token string, done chan struct{}, prog *transferProgress, rate int64) http.Handler {
 	gate := &oneShotGate{done: done}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/d/" + token + "/"
@@ -280,10 +345,16 @@ func oneShotFileHandler(path, token string, done chan struct{}) http.Handler {
 			http.Error(w, "本地文件读不到", http.StatusInternalServerError)
 			return
 		}
+		if fi.Size() > protocol.DirectMaxBytes {
+			http.Error(w, fmt.Sprintf("发送失败：文件超过大小上限 %d 字节", protocol.DirectMaxBytes), http.StatusRequestEntityTooLarge)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
 		if r.Method == http.MethodGet {
-			if _, err := io.Copy(w, f); err != nil {
+			// 只发 stat 时这么多字节：文件在传输中被追加也不会越过 Content-Length。
+			src := wrapRateLimitReader(io.LimitReader(f, fi.Size()), rate)
+			if _, err := io.Copy(wrapProgressWriter(w, prog), src); err != nil {
 				return
 			}
 		}
@@ -318,7 +389,7 @@ func localOutboundIP(hubBase string) (string, error) {
 //
 // 与 put 对称：本机起一次性 HTTPS「只收一次」端点，节点在本机校验路径后 PUT 上来。
 // 落盘先写 .farm.tmp.<token>，字节数核对通过才原子 rename 到目标路径。
-func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, timeout int) error {
+func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, timeout int, rate int64) error {
 	_, dirs, err := nodeInfo(c, node)
 	if err != nil {
 		return err
@@ -329,6 +400,26 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 	}
 	if _, ok := pathx.AnyWithin(dirs, remote); !ok {
 		return fmt.Errorf("节点 %s 的目录白名单不接受路径 %s（补目录：farm node set %s --dirs \"...\"）", node, remote, node)
+	}
+	// 先问节点要体积（结构化 stat），按同样口径放大超时（拿不到就按 --timeout 走）。
+	var wantSize int64
+	eff := timeout
+	if n := remoteFileSize(c, node, remote); n > 0 {
+		wantSize = n
+		if need := int(n/(2<<20)) + 180; need > eff {
+			eff = need
+		}
+	}
+	if wantSize > protocol.DirectMaxBytes {
+		return fmt.Errorf("direct 单文件上限 %d 字节，远端文件 %d 字节", protocol.DirectMaxBytes, wantSize)
+	}
+	prog := newTransferProgress("下载", wantSize, g.json)
+	defer prog.finish()
+	if dir := filepath.Dir(local); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("建本地目标目录失败: %w", err)
+		}
+		cleanupStaleDirectTemps(dir)
 	}
 
 	cert, fp, err := newEphemeralCert()
@@ -352,13 +443,13 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 	done := make(chan struct{}, 1)
 	started := make(chan struct{}, 1)
 	var gateTripped atomic.Bool
-	var got atomic.Int64
+	out := &directUploadState{}
 	tlsLn := tls.NewListener(rawLn, &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
 	})
 	srv := &http.Server{
-		Handler:           withStartSignal(oneShotUploadHandler(tmp, token, done, &got), started),
+		Handler:           withStartSignal(oneShotUploadHandler(tmp, token, done, out, directRecvLimit(wantSize), prog, rate), started),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0,
 	}
@@ -388,15 +479,6 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 
 	ctx, cancel := g.ctx()
 	defer cancel()
-	// 先问节点要体积（结构化 stat），按同样口径放大超时（拿不到就按 --timeout 走）。
-	var wantSize int64
-	eff := timeout
-	if n := remoteFileSize(c, node, remote); n > 0 {
-		wantSize = n
-		if need := int(n/(2<<20)) + 180; need > eff {
-			eff = need
-		}
-	}
 	resp, err := c.Submit(ctx, protocol.SubmitRequest{
 		TargetNode: node,
 		Kind:       protocol.KindDirect,
@@ -414,6 +496,10 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 	}
 	j, err := c.WaitTerminal(ctx, resp.JobID, time.Duration(eff)*time.Second+30*time.Second)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = cancelJobNow(c, resp.JobID)
+			return fmt.Errorf("直连取文件已取消：已请求 hub 撤销任务 %s（%v）", resp.JobID, err)
+		}
 		return fmt.Errorf("直连取文件失败：等待节点任务 %s 结束超时/中断：%w（完整日志在节点上，任务号 %s）", resp.JobID, err, resp.JobID)
 	}
 	if j.Status != protocol.Done {
@@ -428,20 +514,27 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 	case <-time.After(2 * time.Second):
 		return fmt.Errorf("直连取文件失败：节点任务完成但本机没有收到文件")
 	}
+	if out.expected() == "" {
+		return fmt.Errorf("直连取文件失败：节点没有提供 SHA-256 校验值（agent 可能版本过旧），已拒绝落盘")
+	}
+	if gotHash := out.hash(); gotHash != out.expected() {
+		return fmt.Errorf("直连取文件失败：SHA-256 校验不一致（期望 %s，实际 %s）", out.expected(), gotHash)
+	}
 	want, perr := strconv.ParseInt(lastIntLine(j.Summary), 10, 64)
 	if perr != nil {
 		return fmt.Errorf("节点没有回报字节数，无法确认完整性: %q", j.Summary)
 	}
-	if err := finalizeDirectDownload(tmp, local, got.Load(), want); err != nil {
+	got := out.bytes.Load()
+	if err := finalizeDirectDownload(tmp, local, got, want); err != nil {
 		return err
 	}
 	if g.json {
 		return emitJSON(map[string]any{
 			"job_id": resp.JobID, "local": local, "remote": remote,
-			"bytes": got.Load(), "via": "direct",
+			"bytes": got, "via": "direct",
 		})
 	}
-	fmt.Printf("%s:%s → %s（%d 字节，direct 直传）\n", node, remote, local, got.Load())
+	fmt.Printf("%s:%s → %s（%d 字节，direct 直传）\n", node, remote, local, got)
 	return nil
 }
 
@@ -458,7 +551,11 @@ func finalizeDirectDownload(tmp, local string, got, want int64) error {
 }
 
 // oneShotUploadHandler 只认带正确令牌的那一条 PUT 路径，且只能消费一次。
-func oneShotUploadHandler(tmp, token string, done chan struct{}, got *atomic.Int64) http.Handler {
+//
+// 所有实际读到的字节都经过 LimitReader(max+1)：即便没有 Content-Length（chunked），
+// 或者声明的长度是假的，超过 max 也会立即停止、删掉半截临时文件并返回 413。
+// 写入过程中同步算 SHA-256，与发送端 X-Farm-Sha256 声明比对，失败返回 422。
+func oneShotUploadHandler(tmp, token string, done chan struct{}, out *directUploadState, maxBytes int64, prog *transferProgress, rate int64) http.Handler {
 	gate := &oneShotGate{done: done}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/u/" + token + "/"
@@ -471,21 +568,65 @@ func oneShotUploadHandler(tmp, token string, done chan struct{}, got *atomic.Int
 			return
 		}
 		defer gate.finish()
+		if maxBytes <= 0 {
+			maxBytes = protocol.DirectMaxBytes
+		}
+		if r.ContentLength > maxBytes {
+			http.Error(w, fmt.Sprintf("接收失败：文件超过大小上限 %d 字节", maxBytes), http.StatusRequestEntityTooLarge)
+			return
+		}
+		expected := strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(
+			strings.TrimSpace(r.Header.Get("X-Farm-Sha256"))))
+		if expected != "" && !isSHA256Hex(expected) {
+			http.Error(w, "接收失败：X-Farm-Sha256 不是合法的 SHA-256", http.StatusBadRequest)
+			return
+		}
 		f, err := os.Create(tmp)
 		if err != nil {
 			http.Error(w, "本机写不了临时文件", http.StatusInternalServerError)
 			return
 		}
-		n, cerr := io.Copy(f, r.Body)
-		if e := f.Close(); cerr == nil {
-			cerr = e
+		h := sha256.New()
+		body := wrapRateLimitReader(wrapProgressReader(r.Body, prog), rate)
+		n, cerr := io.Copy(io.MultiWriter(f, h), io.LimitReader(body, maxBytes+1))
+		gotHash := hex.EncodeToString(h.Sum(nil))
+		if cerr == nil && n > maxBytes {
+			cerr = fmt.Errorf("文件超过大小上限 %d 字节", maxBytes)
 		}
-		if cerr != nil {
+		if cerr == nil && r.ContentLength >= 0 && n != r.ContentLength {
+			cerr = fmt.Errorf("声明 %d 字节，实际读到 %d 字节", r.ContentLength, n)
+		}
+		if cerr == nil && expected != "" && gotHash != expected {
+			_ = f.Close()
 			_ = os.Remove(tmp)
-			http.Error(w, "接收中断", http.StatusInternalServerError)
+			http.Error(w, fmt.Sprintf("SHA-256 校验失败：期望 %s，实际 %s", expected, gotHash), http.StatusUnprocessableEntity)
 			return
 		}
-		got.Store(n)
+		if cerr != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			code := http.StatusInternalServerError
+			if n > maxBytes {
+				code = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "接收失败："+cerr.Error(), code)
+			return
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			http.Error(w, "落盘失败: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmp)
+			http.Error(w, "落盘失败: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		out.bytes.Store(n)
+		out.sha256.Store(gotHash)
+		out.want.Store(expected)
+		w.Header().Set("X-Farm-Sha256", gotHash)
 		w.WriteHeader(http.StatusOK)
 	})
 }

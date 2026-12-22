@@ -29,7 +29,7 @@ import (
 )
 
 // Version 由 -ldflags "-X main.Version=..." 注入；裸 go build 也有合理默认。
-var Version = "1.0.2"
+var Version = "1.0.3"
 
 func main() { os.Exit(run()) }
 

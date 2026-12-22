@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spengdada/farm/internal/protocol"
 )
@@ -163,6 +164,8 @@ func TestDirectFetchRejectsWrongTLSFingerprint(t *testing.T) {
 			Op:             protocol.DirectFetch,
 			URL:            ts.URL + "/x",
 			TLSFingerprint: strings.Repeat("AB", 32),
+			SHA256:         sha256Of([]byte("should-not-be-written")),
+			Size:           int64(len("should-not-be-written")),
 		},
 	})
 	if res.Status != protocol.Failed || !strings.Contains(res.Err, "指纹") {
@@ -208,6 +211,7 @@ func TestDirectSendPushesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotBody := make(chan []byte, 1)
+	gotSHA := make(chan string, 1)
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut || r.URL.Path != "/u/tok/src.bin" {
 			http.NotFound(w, r)
@@ -215,6 +219,8 @@ func TestDirectSendPushesFile(t *testing.T) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		gotBody <- b
+		gotSHA <- r.Header.Get("X-Farm-Sha256")
+		w.Header().Set("X-Farm-Sha256", r.Header.Get("X-Farm-Sha256"))
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer ts.Close()
@@ -238,6 +244,9 @@ func TestDirectSendPushesFile(t *testing.T) {
 	}
 	if b := <-gotBody; !bytes.Equal(b, payload) {
 		t.Fatalf("推上去的内容不对: %d vs %d", len(b), len(payload))
+	}
+	if h := <-gotSHA; h != sha256Of(payload) {
+		t.Fatalf("发送端应带上源文件 SHA-256，实际 %q", h)
 	}
 }
 
@@ -328,5 +337,173 @@ func TestDirectRejectsForgedRequestOutsideWhitelist(t *testing.T) {
 	})
 	if res.Status != protocol.Failed || !strings.Contains(res.Err, "路径") {
 		t.Fatalf("伪造越界请求应被拒，实际 %s / %s", res.Status, res.Err)
+	}
+}
+
+// 接收端必须按实际读到的字节数限流：服务端不声明 Content-Length（chunked）
+// 也不能无限读，超限立即停、删临时文件、不落目标文件。
+func TestDirectFetchRejectsOversizeChunked(t *testing.T) {
+	root := t.TempDir()
+	payload := bytes.Repeat([]byte("Z"), 4096)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = w.Write(payload[:100])
+			f.Flush()
+			_, _ = w.Write(payload[100:])
+			f.Flush()
+		}
+	}))
+	defer ts.Close()
+	a := testAgent(t)
+	target := filepath.Join(root, "out.bin")
+	res := runDirectSpec(t, a, "j-oversize", protocol.JobSpec{
+		RemotePath:  target,
+		AllowedDirs: []string{root},
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectFetch,
+			URL:            ts.URL + "/d/tok/name.bin",
+			TLSFingerprint: certFPOf(ts),
+			SHA256:         sha256Of(payload),
+			Size:           1000,
+		},
+	})
+	if res.Status != protocol.Failed || !strings.Contains(res.Err, "超过大小上限") {
+		t.Fatalf("超限应失败并说明原因，实际 %s / %s", res.Status, res.Err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("超限不应留下目标文件")
+	}
+	ents, _ := os.ReadDir(root)
+	if len(ents) != 0 {
+		t.Fatalf("超限后临时文件应清理干净，目录还剩 %v", ents)
+	}
+}
+
+func TestDirectFetchRejectsMissingDigest(t *testing.T) {
+	root := t.TempDir()
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("x"))
+	}))
+	defer ts.Close()
+	a := testAgent(t)
+	res := runDirectSpec(t, a, "j-nodigest", protocol.JobSpec{
+		RemotePath:  filepath.Join(root, "out.bin"),
+		AllowedDirs: []string{root},
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectFetch,
+			URL:            ts.URL + "/x",
+			TLSFingerprint: certFPOf(ts),
+			Size:           1,
+		},
+	})
+	if res.Status != protocol.Failed || !strings.Contains(res.Err, "SHA-256") {
+		t.Fatalf("缺摘要应拒绝，实际 %s / %s", res.Status, res.Err)
+	}
+}
+
+func TestDirectFetchRejectsSizeMismatch(t *testing.T) {
+	root := t.TempDir()
+	payload := []byte("12345")
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer ts.Close()
+	a := testAgent(t)
+	target := filepath.Join(root, "out.bin")
+	res := runDirectSpec(t, a, "j-size", protocol.JobSpec{
+		RemotePath:  target,
+		AllowedDirs: []string{root},
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectFetch,
+			URL:            ts.URL + "/x",
+			TLSFingerprint: certFPOf(ts),
+			SHA256:         sha256Of(payload),
+			Size:           10,
+		},
+	})
+	if res.Status != protocol.Failed || !strings.Contains(res.Err, "字节数不符") {
+		t.Fatalf("大小不符应失败，实际 %s / %s", res.Status, res.Err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("大小不符不应留下目标文件")
+	}
+}
+
+// 用户取消（context 取消）时必须中断传输并删掉未完成的临时文件。
+func TestDirectFetchCancelCleansTemp(t *testing.T) {
+	root := t.TempDir()
+	started := make(chan struct{})
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("partial"))
+			f.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+	a := testAgent(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	spec := protocol.JobSpec{
+		JobID:       "j-cancel",
+		Kind:        protocol.KindDirect,
+		RemotePath:  filepath.Join(root, "out.bin"),
+		AllowedDirs: []string{root},
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectFetch,
+			URL:            ts.URL + "/x",
+			TLSFingerprint: certFPOf(ts),
+			SHA256:         sha256Of([]byte("partial")),
+			Size:           1000,
+		},
+	}
+	done := make(chan protocol.JobResult, 1)
+	go func() { done <- a.runDirect(ctx, spec, protocol.JobResult{}) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("服务端没开始发送")
+	}
+	cancel()
+	select {
+	case res := <-done:
+		if res.Status != protocol.Failed {
+			t.Fatalf("取消应失败，实际 %s", res.Status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消后 directFetch 没返回")
+	}
+	ents, _ := os.ReadDir(root)
+	if len(ents) != 0 {
+		t.Fatalf("取消后临时文件应清理干净，目录还剩 %v", ents)
+	}
+}
+
+// 接收端拒绝时要把 HTTP 响应里的具体原因带回任务结果，而不是只说 422。
+func TestDirectSendSurfacesHTTPFailure(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src.bin")
+	if err := os.WriteFile(src, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "SHA-256 校验失败：期望 aa，实际 bb", http.StatusUnprocessableEntity)
+	}))
+	defer ts.Close()
+	a := testAgent(t)
+	res := runDirectSpec(t, a, "j-send-422", protocol.JobSpec{
+		RemotePath:  src,
+		AllowedDirs: []string{root},
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectSend,
+			URL:            ts.URL + "/u/tok/src.bin",
+			TLSFingerprint: certFPOf(ts),
+			Size:           int64(len("payload")),
+		},
+	})
+	if res.Status != protocol.Failed || !strings.Contains(res.Err, "SHA-256") || !strings.Contains(res.Err, "422") {
+		t.Fatalf("422 的响应正文应带回来，实际 %s / %s", res.Status, res.Err)
 	}
 }

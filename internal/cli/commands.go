@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -142,8 +143,8 @@ func usage() {
   farm update [--target 1.0.0] [--max 1] [--dry-run] [--watch]   滚动升级 agent：逐台排水、换二进制、验证回线
   farm dispatch [on|off]      查看/开关全局任务分摊；off 会等存量池任务跑完
   farm tail --node <名字> <远端路径> [-n 100] [--grep "ERROR|Exception"]
-  farm fs get --node <名字> <远端> <本地>
-  farm fs put --node <名字> <本地> <远端>
+  farm fs get --node <名字> [--limit 5MB] <远端> <本地>
+  farm fs put --node <名字> [--limit 5MB] <本地> <远端>
   farm job  <job_id> [--full-log]
   farm job  ls [--node <id>] [--status <状态[,状态]>] [--limit 50] [--json]
   farm job  gc [--older-than 168h] [--status done,failed] [--dry-run] [--yes]
@@ -210,7 +211,8 @@ func (g *globals) client() (*Client, error) {
 }
 
 func (g *globals) ctx() (context.Context, context.CancelFunc) {
-	return context.WithCancel(context.Background())
+	// Ctrl+C 不直接杀进程：先把 ctx 取消，让等待方有机会请求 hub 撤销任务。
+	return signal.NotifyContext(context.Background(), os.Interrupt)
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +976,10 @@ func submitAndMaybeWait(g globals, req protocol.SubmitRequest, async bool, wait 
 
 	j, err := c.WaitTerminal(ctx, resp.JobID, wait)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = cancelJobNow(c, resp.JobID)
+			return fmt.Errorf("已取消：已请求 hub 撤销任务 %s（%v）", resp.JobID, err)
+		}
 		return fmt.Errorf("%w（job %s）", err, resp.JobID)
 	}
 	if j.TargetNode == "" {

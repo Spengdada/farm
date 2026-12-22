@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.3 — 2026-12-23
+
+稳定性与文件传输加固。CLI / hub / agent / 桌面端 / MCP server 统一版本号为 `1.0.3`。
+
+### Fixed
+
+- **Direct 接收端大小限制**：CLI 上传 handler 与 Agent `directFetch` 不再无上限 `io.Copy`，改为 `io.LimitReader(max+1)` 按实际读取字节截断；按声明大小精确限制、未声明时 16 GiB 硬上限。超限立即停止、删除临时文件并返回明确错误（HTTP 413 / 任务失败原因）。
+- **Direct 双端 SHA-256 统一校验**：`fs put --direct` 发送端先算摘要（原有）；`fs get --direct` 的发送端 Agent 在推送前算源文件 SHA-256 并带 `X-Farm-Sha256`，CLI 接收时边写边算并比对，只在校验通过后原子改名；摘要不符 422 并删除临时文件。
+- **Direct 临时文件清理**：失败/取消路径删 `.farm-put-*` 与 CLI `.farm.tmp.<token>`；CLI 每次直传前清理 24h 以上的遗留临时文件（按 mtime，不碰进行中的传输）；Agent 在 direct fetch 前复用 `recoverDir`。
+- **Agent 断线重连**：指数退避加入 ±25% 随机抖动，避免 hub 重启后一批节点同一秒重连；连接成功后重置退避（原有逻辑保留）。
+- **Hub 重启后的连接状态**：启动时把上次遗留的 `ONLINE` 标回 `OFFLINE`，等待 agent 重连 Hello 恢复，避免把旧连接显示成在线。
+- **心跳数据库写入**：心跳仍 15 秒一次，但 `last_seen` 和动态指标先记内存；仅指标明显变化、eligible 变化或满 60 秒才写库。节点列表/派发判断使用内存最新值。
+- **CLI 文件传输体验**：`farm fs get/put` 终端下显示进度、已传大小和实时速度，结束给平均速度；新增 `--limit`（如 `5MB` / `10MB/s`）简单限速；Ctrl+C 会请求 hub 撤销正在等待的任务；Agent 推送遇到接收端拒绝时把 HTTP 响应正文带回错误。
+- **连接回收**：Agent 的直连 HTTP 客户端与 blob HTTP 客户端结束后关闭空闲连接。
+
+### Tests
+
+- 新增：chunked 超限、Content-Length 超限、摘要不符、取消清理、缺摘要、大小不符、422 正文回传、重连抖动边界、心跳跳写等回归测试。
+
+### Compatibility
+
+- 旧版 agent 的 `fs get --direct` 不带 `X-Farm-Sha256`：新 CLI 会拒绝并对 `fs get` 自动回退 hub 中转（`--direct` 则报错）。
+- 升级顺序不变：hub → 控制机 CLI → `farm update --target 1.0.3`。
+
 ## 1.0.2 — 2026-12-22
 
 安全与稳定性修复。CLI / hub / agent / 桌面端 / MCP server 统一版本号为 `1.0.2`。
