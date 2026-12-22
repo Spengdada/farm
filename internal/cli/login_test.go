@@ -48,7 +48,7 @@ func TestCmdLoginSavesVerifiedConfig(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/healthz":
-			_, _ = w.Write([]byte(`{"ok":true,"fp":"AA:BB:CC"}`))
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/v1/nodes":
 			if r.Header.Get("Authorization") != "Bearer test-admin-token" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -134,7 +134,7 @@ func TestCmdLoginRejectsBadToken(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/healthz":
-			_, _ = w.Write([]byte(`{"ok":true,"fp":"AA:BB:CC"}`))
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/v1/nodes":
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		default:
