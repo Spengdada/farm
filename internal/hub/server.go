@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +57,9 @@ type Server struct {
 	// 输出分片可能把 token 切成两半，不能每个分片独立正则替换。
 	outMu        sync.Mutex
 	outRedactors map[string]*redact.Stream
+
+	// authLimit 对运维密码的在线猜测按来源 IP 限速。
+	authLimit *authLimiter
 }
 
 // New 组装 hub。
@@ -82,6 +86,7 @@ func New(cfg *Config, store *storage.Store, log *slog.Logger) (*Server, error) {
 		dlock:        make(map[string]*sync.Mutex),
 		blob:         blob,
 		outRedactors: make(map[string]*redact.Stream),
+		authLimit:    newAuthLimiter(),
 	}
 	s.cfg.Store(cfg)
 	return s, nil
@@ -96,25 +101,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/agent/ws", s.handleAgentWS)
 
 	mux.Handle("GET /v1/nodes", s.admin(http.HandlerFunc(s.handleListNodes)))
-	mux.Handle("POST /v1/nodes", s.admin(http.HandlerFunc(s.handleAddNode)))
-	mux.Handle("DELETE /v1/nodes/{id}", s.admin(http.HandlerFunc(s.handleDeleteNode)))
-	mux.Handle("PATCH /v1/nodes/{id}", s.admin(http.HandlerFunc(s.handlePatchNode)))
-	mux.Handle("POST /v1/nodes/{id}/rename", s.admin(http.HandlerFunc(s.handleRenameNode)))
-	mux.Handle("GET /v1/nodes/{id}/kit", s.admin(http.HandlerFunc(s.handleNodeKit)))
+	mux.Handle("POST /v1/nodes", s.adminStrict(http.HandlerFunc(s.handleAddNode)))
+	mux.Handle("DELETE /v1/nodes/{id}", s.adminStrict(http.HandlerFunc(s.handleDeleteNode)))
+	mux.Handle("PATCH /v1/nodes/{id}", s.adminStrict(http.HandlerFunc(s.handlePatchNode)))
+	mux.Handle("POST /v1/nodes/{id}/rename", s.adminStrict(http.HandlerFunc(s.handleRenameNode)))
+	mux.Handle("GET /v1/nodes/{id}/kit", s.adminStrict(http.HandlerFunc(s.handleNodeKit)))
 	mux.Handle("POST /v1/nodes/{id}/drain", s.admin(http.HandlerFunc(s.handleDrain)))
 	mux.Handle("POST /v1/nodes/{id}/undrain", s.admin(http.HandlerFunc(s.handleUndrain)))
 	mux.Handle("POST /v1/nodes/{id}/disable", s.admin(http.HandlerFunc(s.handleDisable)))
 	mux.Handle("POST /v1/nodes/{id}/enable", s.admin(http.HandlerFunc(s.handleEnable)))
-	mux.Handle("POST /v1/reload", s.admin(http.HandlerFunc(s.handleReload)))
+	mux.Handle("POST /v1/reload", s.adminStrict(http.HandlerFunc(s.handleReload)))
 	mux.Handle("GET /v1/dispatch", s.admin(http.HandlerFunc(s.handleDispatchStatus)))
-	mux.Handle("POST /v1/dispatch", s.admin(http.HandlerFunc(s.handleDispatchAction)))
+	mux.Handle("POST /v1/dispatch", s.adminStrict(http.HandlerFunc(s.handleDispatchAction)))
 	mux.Handle("POST /v1/jobs", s.admin(http.HandlerFunc(s.handleSubmit)))
 	mux.Handle("GET /v1/jobs", s.admin(http.HandlerFunc(s.handleListJobs)))
-	mux.Handle("POST /v1/jobs/gc", s.admin(http.HandlerFunc(s.handleGCJobs)))
+	mux.Handle("POST /v1/jobs/gc", s.adminStrict(http.HandlerFunc(s.handleGCJobs)))
 	mux.Handle("GET /v1/jobs/{id}", s.admin(http.HandlerFunc(s.handleGetJob)))
 	mux.Handle("GET /v1/jobs/{id}/inspect", s.admin(http.HandlerFunc(s.handleInspectJob)))
 	mux.Handle("POST /v1/jobs/{id}/cancel", s.admin(http.HandlerFunc(s.handleCancel)))
-	mux.Handle("POST /v1/jobs/{id}/resolve", s.admin(http.HandlerFunc(s.handleResolveJob)))
+	mux.Handle("POST /v1/jobs/{id}/resolve", s.adminStrict(http.HandlerFunc(s.handleResolveJob)))
 	mux.Handle("PUT /v1/agent/blob/{id}", http.HandlerFunc(s.handleAgentBlobPut))
 	mux.Handle("POST /v1/blob/{id}", s.admin(http.HandlerFunc(s.handleBlobPut)))
 	mux.Handle("GET /v1/blob/{id}", s.admin(http.HandlerFunc(s.handleBlobGet)))
@@ -176,9 +181,10 @@ func (s *Server) Run(ctx context.Context) error {
 
 // admin 是 REST 接口的鉴权中间件。它认两种凭据：
 //  1. 管理令牌（原逻辑，任何来源）；
-//  2. 运维密码（哈希在 nodes.yaml），但只接受来自 mesh 10.144.0.0/24 或本机回环的来源。
+//  2. 运维密码（Argon2id 哈希在 nodes.yaml），但只接受来自 mesh 10.144.0.0/24 或本机回环的来源。
 //
-// 这样别的机器只要知道登录密码就能派活，公网扫描器拿到密码也进不来。
+// 运维密码登录失败按来源 IP 限速（每分钟最多 5 次），窗口到期自动恢复。
+// 审计只记事件，不记密码或令牌原文。
 func (s *Server) admin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.config()
@@ -187,12 +193,64 @@ func (s *Server) admin(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if isMeshSource(r) && cfg.CheckOperatorPassword(tok) {
-			next.ServeHTTP(w, r)
-			return
+		if isMeshSource(r) {
+			ip := clientIP(r)
+			if ok, wait := s.authLimit.allow(ip); !ok {
+				secs := int(wait.Seconds()) + 1
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				s.store.Audit(r.Context(), "unknown", "", "auth_failed", "operator", "rate_limited")
+				writeJSON(w, http.StatusTooManyRequests, protocol.ErrorResponse{
+					Error: fmt.Sprintf("认证失败次数过多，请 %d 秒后再试", secs)})
+				return
+			}
+			if ok, rehash := cfg.VerifyOperatorPassword(tok); ok {
+				s.authLimit.success(ip)
+				if rehash {
+					s.upgradeOperatorPassword(tok)
+				}
+				s.store.Audit(r.Context(), "operator", "", "operator_login", "", "ok")
+				next.ServeHTTP(w, r)
+				return
+			}
+			if tok != "" {
+				s.authLimit.fail(ip)
+				s.store.Audit(r.Context(), "unknown", "", "auth_failed", "operator", "bad_password")
+			} else {
+				s.store.Audit(r.Context(), "unknown", "", "auth_failed", "operator", "missing_credential")
+			}
+		} else if tok != "" {
+			s.store.Audit(r.Context(), "unknown", "", "auth_failed", "", "forbidden_source")
 		}
 		writeJSON(w, http.StatusUnauthorized, protocol.ErrorResponse{Error: "unauthorized"})
 	})
+}
+
+// upgradeOperatorPassword 把旧版 SHA-256 哈希在登录成功后立即升级为 Argon2id 并落盘。
+func (s *Server) upgradeOperatorPassword(password string) {
+	hash, err := HashOperatorPassword(password)
+	if err != nil {
+		s.log.Warn("升级运维密码哈希失败", "err", err)
+		return
+	}
+	cfg := s.config().clone()
+	cfg.OperatorPasswordHash = hash
+	if err := cfg.Save(); err != nil {
+		s.log.Warn("保存升级后的运维密码哈希失败", "err", err)
+		return
+	}
+	if err := s.reload(); err != nil {
+		s.log.Warn("重载升级后的运维密码哈希失败", "err", err)
+		return
+	}
+	s.store.Audit(context.Background(), "system", "", "operator_password_upgrade", "", "ok")
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return strings.TrimSpace(host)
 }
 
 // adminStrict 只认管理令牌，不给运维密码。用于轮换管理令牌、改运维密码这类
@@ -211,11 +269,7 @@ func (s *Server) adminStrict(next http.Handler) http.Handler {
 // isMeshSource 判断请求是不是从 EasyTier 网段或本机发起的。
 // 只看 TCP 来源地址，不看 X-Forwarded-For（hub 前面没有反向代理）。
 func isMeshSource(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	ip := net.ParseIP(strings.TrimSpace(host))
+	ip := net.ParseIP(clientIP(r))
 	if ip == nil {
 		return false
 	}
@@ -830,6 +884,7 @@ func (s *Server) dispatch(nodeID string) {
 			TimeoutSec:  rec.TimeoutSec,
 			Cwd:         rec.Cwd,
 			AllowedDirs: nc.AllowedDirs,
+			Direct:      rec.Direct,
 			Attempt:     rec.Attempt,
 			LeaseToken:  rec.LeaseToken,
 		}

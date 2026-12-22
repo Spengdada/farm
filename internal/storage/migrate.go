@@ -110,6 +110,12 @@ var migrations = []migration{
 		// 没有这列，排水会把自己也拒之门外。
 		`ALTER TABLE jobs ADD COLUMN allow_draining INTEGER NOT NULL DEFAULT 0`,
 	}},
+
+	{version: 6, name: "v1.0.1-结构化直连传输", stmts: []string{
+		// direct 任务的结构化参数（op / url / tls_fingerprint / sha256 / size）。
+		// 路径仍在 remote_path；URL 含一次性令牌，不写进 cmd，避免进审计与日志。
+		`ALTER TABLE jobs ADD COLUMN direct_json TEXT NOT NULL DEFAULT ''`,
+	}},
 }
 
 // migrate 把库推到最新版本。

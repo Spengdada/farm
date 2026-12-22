@@ -4,17 +4,21 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,6 +98,8 @@ func (a *Agent) execJob(parent context.Context, spec protocol.JobSpec) {
 		res = a.runGet(ctx, spec, res)
 	case protocol.KindPut:
 		res = a.runPut(ctx, spec, res)
+	case protocol.KindDirect:
+		res = a.runDirect(ctx, spec, res)
 	default:
 		res.Status = protocol.Failed
 		res.TermReason = protocol.TermUnsupportedKind
@@ -122,16 +128,70 @@ func (a *Agent) execJob(parent context.Context, spec protocol.JobSpec) {
 		"reason", res.TermReason, "耗时", res.FinishedAt.Sub(res.StartedAt).Round(time.Millisecond))
 }
 
-// checkPath 在 agent 本机做真实路径校验。
-// hub 没有下发受管目录时（0.1.2 老 hub）只能跳过，并留下明确日志。
+// checkPath 在 agent 本机做真实路径校验（仅用于 cwd 这类目录）。
+// 空白名单明确表示禁止文件操作，不再因为「老 hub 没下发目录」而放行。
 func (a *Agent) checkPath(spec protocol.JobSpec, p string) (string, error) {
 	if len(spec.AllowedDirs) == 0 {
-		a.log.Warn("任务未携带受管目录，跳过本地路径复核（hub 版本较旧）", "job", spec.JobID)
-		return p, nil
+		return "", fmt.Errorf("节点未配置受管目录（allowed_dirs），禁止路径操作: %s", p)
 	}
 	clean, err := safepath.Resolve(spec.AllowedDirs, p)
 	if err != nil {
 		return "", fmt.Errorf("路径校验失败: %w", err)
+	}
+	return clean, nil
+}
+
+// fileOp 是文件操作的类型，统一路径授权按操作类型做不同检查。
+type fileOp string
+
+const (
+	fileOpStat  fileOp = "stat"
+	fileOpRead  fileOp = "read"
+	fileOpWrite fileOp = "write"
+)
+
+// validateFileOperation 是 Agent 端文件操作的统一授权入口：
+// 校验操作类型、白名单（空 = 禁止）、规范化路径、真实路径、symlink/Junction、
+// 文件类型与大小。CLI 与 hub 的检查只是前置拒绝，这里是最终执行端校验。
+func (a *Agent) validateFileOperation(spec protocol.JobSpec, op fileOp, p string) (string, error) {
+	if len(spec.AllowedDirs) == 0 {
+		return "", fmt.Errorf("节点未配置受管目录（allowed_dirs），禁止文件操作")
+	}
+	clean, err := safepath.Resolve(spec.AllowedDirs, p)
+	if err != nil {
+		return "", fmt.Errorf("路径校验失败: %w", err)
+	}
+	fi, err := os.Lstat(clean)
+	switch op {
+	case fileOpStat, fileOpRead:
+		if err != nil {
+			return "", fmt.Errorf("文件不存在或不可读: %w", err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", safepath.ErrLink
+		}
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("只支持普通文件: %s", p)
+		}
+	case fileOpWrite:
+		switch {
+		case err == nil:
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return "", safepath.ErrLink
+			}
+			if fi.IsDir() {
+				return "", fmt.Errorf("目标是目录，不能覆盖: %s", p)
+			}
+			if !fi.Mode().IsRegular() {
+				return "", fmt.Errorf("目标不是普通文件: %s", p)
+			}
+		case errors.Is(err, os.ErrNotExist):
+			// 新建文件：父目录真实路径已在 safepath.Resolve 里校验过。
+		default:
+			return "", fmt.Errorf("检查目标失败: %w", err)
+		}
+	default:
+		return "", fmt.Errorf("未知文件操作 %q", op)
 	}
 	return clean, nil
 }
@@ -314,7 +374,7 @@ func summarizeFile(path string) string {
 
 // runTail 在 agent 侧读日志并过滤，只把命中行送回去——4G 节点不要拉整份文件。
 func (a *Agent) runTail(ctx context.Context, spec protocol.JobSpec, res protocol.JobResult) protocol.JobResult {
-	path, perr := a.checkPath(spec, spec.RemotePath)
+	path, perr := a.validateFileOperation(spec, fileOpRead, spec.RemotePath)
 	if perr != nil {
 		res.Status = protocol.Failed
 		res.Err = perr.Error()
@@ -410,6 +470,256 @@ func lastIndexByte(b []byte, c byte) int {
 }
 
 // ---------------------------------------------------------------------------
+// 结构化直连文件传输（KindDirect）
+// ---------------------------------------------------------------------------
+
+// directHTTPClient 返回钉死临时端点证书指纹的 HTTPS 客户端。
+// 自签临时证书不做 CA 链校验，但必须与 hub 通过可信控制链路下发的指纹完全一致。
+func directHTTPClient(tlsFP string) (*http.Client, error) {
+	want, ok := canonicalFP(tlsFP)
+	if !ok {
+		return nil, errors.New("direct 传输缺少合法的 TLS 证书指纹，拒绝连接")
+	}
+	tr := &http.Transport{
+		Proxy: nil,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, // 只跳过链校验，身份由指纹钉死
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return errors.New("direct 端点未提供证书")
+				}
+				got, err := certSHA256(rawCerts[0])
+				if err != nil {
+					return err
+				}
+				if got != want {
+					return fmt.Errorf("direct 端点证书指纹不符\n  期望 %s\n  实际 %s", want, got)
+				}
+				return nil
+			},
+		},
+	}
+	return &http.Client{Transport: tr}, nil
+}
+
+func directEndpointURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("direct 传输只接受 https:// 临时端点")
+	}
+	return nil
+}
+
+// openCheckedRegular 打开文件后再用 Lstat + SameFile 核对一次，防止校验与打开之间
+// 文件被换成符号链接 / Junction / 别的文件（TOCTOU）。
+func openCheckedRegular(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("打开失败: %w", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("读取文件信息失败: %w", err)
+	}
+	lfi, lerr := os.Lstat(path)
+	if lerr != nil || lfi.Mode()&os.ModeSymlink != 0 || !os.SameFile(fi, lfi) {
+		_ = f.Close()
+		return nil, nil, errors.New("文件在校验后被替换，已拒绝")
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errors.New("只支持普通文件")
+	}
+	return f, fi, nil
+}
+
+// runDirect 是结构化直连文件操作的唯一入口。远端路径只来自 spec.RemotePath，
+// 不拼接进任何 shell 命令；所有路径都先过 validateFileOperation 终审。
+func (a *Agent) runDirect(ctx context.Context, spec protocol.JobSpec, res protocol.JobResult) protocol.JobResult {
+	res.Status = protocol.Failed
+	d := spec.Direct
+	if d == nil {
+		res.Err = "direct 任务缺少 direct 参数"
+		return res
+	}
+	switch d.Op {
+	case protocol.DirectStat:
+		path, err := a.validateFileOperation(spec, fileOpStat, spec.RemotePath)
+		if err != nil {
+			res.Err = err.Error()
+			return res
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			res.Err = "读取文件大小失败: " + err.Error()
+			return res
+		}
+		res.Status = protocol.Done
+		res.Summary = strconv.FormatInt(fi.Size(), 10)
+		return res
+	case protocol.DirectFetch:
+		return a.directFetch(ctx, spec, d, res)
+	case protocol.DirectSend:
+		return a.directSend(ctx, spec, d, res)
+	default:
+		res.Err = fmt.Sprintf("不支持的 direct 操作 %q", d.Op)
+		return res
+	}
+}
+
+// directFetch 从临时 HTTPS 端点拉文件，写到白名单内的 RemotePath。
+func (a *Agent) directFetch(ctx context.Context, spec protocol.JobSpec, d *protocol.DirectSpec, res protocol.JobResult) protocol.JobResult {
+	res.Status = protocol.Failed
+	if err := directEndpointURL(d.URL); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	target, err := a.validateFileOperation(spec, fileOpWrite, spec.RemotePath)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	dir := filepath.Dir(target)
+	if fi, derr := os.Stat(dir); derr != nil || !fi.IsDir() {
+		res.Err = "目标目录不存在: " + dir
+		return res
+	}
+	client, err := directHTTPClient(d.TLSFingerprint)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.URL, nil)
+	if err != nil {
+		res.Err = "构造请求失败: " + err.Error()
+		return res
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		res.Err = "拉取失败: " + err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		res.Err = fmt.Sprintf("拉取失败: 端点返回 HTTP %d", resp.StatusCode)
+		return res
+	}
+	// 临时文件放目标目录，复用 .farm-put-* 前缀以便崩溃残留被 recoverDir 回收。
+	tmp, err := os.CreateTemp(dir, ".farm-put-*")
+	if err != nil {
+		res.Err = "建临时文件失败: " + err.Error()
+		return res
+	}
+	tmpName := tmp.Name()
+	installed := false
+	defer func() {
+		if !installed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	h := sha256.New()
+	n, cerr := io.Copy(io.MultiWriter(tmp, h), resp.Body)
+	if cerr != nil {
+		_ = tmp.Close()
+		res.Err = "下载中断: " + cerr.Error()
+		return res
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		_ = tmp.Close()
+		res.Err = fmt.Sprintf("下载不完整：声明 %d 字节，实际 %d 字节", resp.ContentLength, n)
+		return res
+	}
+	if d.Size > 0 && n != d.Size {
+		_ = tmp.Close()
+		res.Err = fmt.Sprintf("字节数不符：期望 %d，实际 %d", d.Size, n)
+		return res
+	}
+	if d.SHA256 != "" {
+		want := strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(strings.TrimSpace(d.SHA256)))
+		if got := hex.EncodeToString(h.Sum(nil)); got != want {
+			_ = tmp.Close()
+			res.Err = fmt.Sprintf("SHA-256 不符：期望 %s，实际 %s", want, got)
+			return res
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		res.Err = "落盘失败: " + err.Error()
+		return res
+	}
+	if err := tmp.Close(); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	// 落盘前复核路径：防止检查与写入之间目标被换成符号链接/Junction。
+	if _, err := a.validateFileOperation(spec, fileOpWrite, spec.RemotePath); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	if _, err := installFile(tmpName, target); err != nil {
+		res.Err = "写入目标失败: " + err.Error()
+		return res
+	}
+	installed = true
+	res.Status = protocol.Done
+	res.Summary = strconv.FormatInt(n, 10)
+	return res
+}
+
+// directSend 把白名单内的 RemotePath 推到临时 HTTPS 端点。
+func (a *Agent) directSend(ctx context.Context, spec protocol.JobSpec, d *protocol.DirectSpec, res protocol.JobResult) protocol.JobResult {
+	res.Status = protocol.Failed
+	if err := directEndpointURL(d.URL); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	path, err := a.validateFileOperation(spec, fileOpRead, spec.RemotePath)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	f, fi, err := openCheckedRegular(path)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	defer f.Close()
+	if d.Size > 0 && fi.Size() != d.Size {
+		res.Err = fmt.Sprintf("远端文件大小与预期不一致：期望 %d，实际 %d", d.Size, fi.Size())
+		return res
+	}
+	client, err := directHTTPClient(d.TLSFingerprint)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, d.URL, f)
+	if err != nil {
+		res.Err = "构造请求失败: " + err.Error()
+		return res
+	}
+	req.ContentLength = fi.Size()
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := client.Do(req)
+	if err != nil {
+		res.Err = "推送失败: " + err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		res.Err = fmt.Sprintf("推送失败: 端点返回 HTTP %d", resp.StatusCode)
+		return res
+	}
+	res.Status = protocol.Done
+	res.Summary = strconv.FormatInt(fi.Size(), 10)
+	return res
+}
+
+// ---------------------------------------------------------------------------
 // 文件传输
 // ---------------------------------------------------------------------------
 
@@ -450,7 +760,7 @@ type chunkQueue struct {
 var pendingChunks sync.Map // jobID -> *chunkQueue
 
 func (a *Agent) runPut(ctx context.Context, spec protocol.JobSpec, res protocol.JobResult) protocol.JobResult {
-	target, perr := a.checkPath(spec, spec.RemotePath)
+	target, perr := a.validateFileOperation(spec, fileOpWrite, spec.RemotePath)
 	if perr != nil {
 		res.Status = protocol.Failed
 		res.Err = perr.Error()
@@ -460,6 +770,12 @@ func (a *Agent) runPut(ctx context.Context, spec protocol.JobSpec, res protocol.
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		res.Status = protocol.Failed
 		res.Err = "建目录失败: " + err.Error()
+		return res
+	}
+	// 建目录后再复核一次目标路径，避免父目录被换成链接后继续写入。
+	if _, err := a.validateFileOperation(spec, fileOpWrite, spec.RemotePath); err != nil {
+		res.Status = protocol.Failed
+		res.Err = err.Error()
 		return res
 	}
 	recoverDir(a, dir)
@@ -538,7 +854,7 @@ func (a *Agent) runPut(ctx context.Context, spec protocol.JobSpec, res protocol.
 }
 
 func (a *Agent) runGet(ctx context.Context, spec protocol.JobSpec, res protocol.JobResult) protocol.JobResult {
-	path, perr := a.checkPath(spec, spec.RemotePath)
+	path, perr := a.validateFileOperation(spec, fileOpRead, spec.RemotePath)
 	if perr != nil {
 		res.Status = protocol.Failed
 		res.Err = perr.Error()
@@ -550,10 +866,10 @@ func (a *Agent) runGet(ctx context.Context, spec protocol.JobSpec, res protocol.
 		res.Summary = fmt.Sprintf("已通过 HTTP 上传 %d 字节", n)
 		return res
 	}
-	f, err := os.Open(path)
+	f, _, err := openCheckedRegular(path)
 	if err != nil {
 		res.Status = protocol.Failed
-		res.Err = "打开失败: " + err.Error()
+		res.Err = err.Error()
 		return res
 	}
 	defer f.Close()
@@ -690,12 +1006,30 @@ func certSHA256(der []byte) (string, error) {
 	return strings.Join(parts, ":"), nil
 }
 
+// fileSHA256Hex 计算本地文件的 SHA-256（小写十六进制）。
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // uploadGetHTTP 把 `fs get` 的结果文件 PUT 到 hub 的 /v1/agent/blob/{id}。
 // 返回 ok=false 表示这条路走不通（老 hub 没端点/网络失败），调用方回退 WS 分片。
 // 只有 404/405/501 视为「hub 不支持」，不再换下一台；其它错误换下一台再试。
 func (a *Agent) uploadGetHTTP(ctx context.Context, jobID, path string) (int64, bool) {
 	fi, err := os.Stat(path)
 	if err != nil || fi.IsDir() {
+		return 0, false
+	}
+	sum, serr := fileSHA256Hex(path)
+	if serr != nil {
 		return 0, false
 	}
 	for _, hub := range a.hubList() {
@@ -707,7 +1041,7 @@ func (a *Agent) uploadGetHTTP(ctx context.Context, jobID, path string) (int64, b
 			continue
 		}
 		client := &http.Client{Transport: &http.Transport{TLSClientConfig: d.TLSClientConfig, Proxy: nil}}
-		f, oerr := os.Open(path)
+		f, fi, oerr := openCheckedRegular(path)
 		if oerr != nil {
 			return 0, false
 		}
@@ -719,6 +1053,7 @@ func (a *Agent) uploadGetHTTP(ctx context.Context, jobID, path string) (int64, b
 		req.ContentLength = fi.Size()
 		req.Header.Set("Authorization", protocol.BearerPrefix+a.opt.Token)
 		req.Header.Set("X-Farm-Node", a.opt.NodeID)
+		req.Header.Set("X-Farm-Sha256", sum)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		resp, rerr := client.Do(req)
 		_ = f.Close()

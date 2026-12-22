@@ -2,10 +2,17 @@ package cli
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,7 +33,7 @@ import (
 const directServeTTL = 10 * time.Minute
 
 // directConnectGate 是「节点连上来了吗」的等待上限。auto 模式下超过这个时间还没有
-// 任何一个请求打进来，就认定直连不可达，关掉监听让 curl 立刻失败，然后回退 hub。
+// 任何一个请求打进来，就认定直连不可达，关掉监听让客户端立刻失败，然后回退 hub。
 const directConnectGate = 25 * time.Second
 
 // serveTTL 按体积放大一次性服务的存活时间，最少 directServeTTL。
@@ -49,11 +57,78 @@ func withStartSignal(h http.Handler, started chan<- struct{}) http.Handler {
 	})
 }
 
+// newEphemeralCert 为单次直连生成临时自签证书（ECDSA P-256），返回证书与
+// SHA-256 指纹。指纹通过 hub 的可信控制链路（DirectSpec.TLSFingerprint）交给
+// 节点钉死，避免明文 HTTP 泄露文件内容与一次性令牌。
+func newEphemeralCert() (tls.Certificate, string, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "farm-direct"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	sum := sha256.Sum256(der)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, formatCertFP(sum[:]), nil
+}
+
+// directHostPort 推算节点该访问的本机地址与端口。
+func directHostPort(c *Client, advertise string, port int) (string, error) {
+	host := advertise
+	if host == "" {
+		ip, err := localOutboundIP(c.Base())
+		if err != nil {
+			return "", fmt.Errorf("推算节点该访问的本机地址失败（可加 --advertise 指定）: %w", err)
+		}
+		host = ip
+	}
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		host = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
+	}
+	return host, nil
+}
+
+// oneShotGate 实现 AVAILABLE(0) → IN_USE(1) → CONSUMED(2) 原子状态机：
+// 并发请求只有一个能通过 CompareAndSwap 进入，其余直接失败；消费后不再可用。
+type oneShotGate struct {
+	state atomic.Int32
+	once  sync.Once
+	done  chan<- struct{}
+}
+
+func (g *oneShotGate) acquire() bool { return g.state.CompareAndSwap(0, 1) }
+
+func (g *oneShotGate) finish() {
+	g.state.Store(2)
+	g.once.Do(func() {
+		if g.done != nil {
+			select {
+			case g.done <- struct{}{}:
+			default:
+			}
+		}
+	})
+}
+
 // fsPutDirect 让目标节点直接从本机拉文件，字节不经过 hub。
 //
-// 走的是「本机起一次性 HTTP 服务 + 节点主动出站拉」：两个方向都是主动连接，
-// 不需要任何一端有公网入站。实际链路取决于网络：同局域网可直接到达，
-// 跨网时经组网中继转发。
+// 本机起一次性 HTTPS 端点（临时自签证书 + 随机路径令牌），通过结构化 direct 任务
+// 把 URL、证书指纹、摘要和远端路径交给节点；节点在本机做路径终审后直连拉取。
+// 远端路径不进入任何 shell 命令字符串，节点也不需要 curl / PowerShell。
 func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, timeout int) error {
 	fi, err := os.Stat(local)
 	if err != nil {
@@ -62,49 +137,64 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 	if fi.IsDir() {
 		return fmt.Errorf("direct 只支持单文件")
 	}
-	osName, dirs, err := nodeInfo(c, node)
+	_, dirs, err := nodeInfo(c, node)
 	if err != nil {
 		return err
 	}
-	// direct 落下的是 shell 命令，hub 对 fs 作业的 allowed_dirs 校验管不到这里，
-	// 必须在 CLI 侧补一遍，否则 --direct 就成了「任意路径随便写」。
-	if len(dirs) > 0 {
-		if _, ok := pathx.AnyWithin(dirs, remote); !ok {
-			return fmt.Errorf("节点 %s 的目录白名单不接受路径 %s（补目录：farm node set %s --dirs \"...\"）", node, remote, node)
-		}
+	// CLI 侧预检只是体验优化；最终授权由 Agent 用同一份 allowed_dirs 再校验。
+	// 空白名单明确表示禁止文件操作，不能解释为「允许任意目录」。
+	if len(dirs) == 0 {
+		return fmt.Errorf("节点 %s 未配置受管目录，禁止文件操作（补目录：farm node set %s --dirs \"...\"）", node, node)
 	}
-
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if _, ok := pathx.AnyWithin(dirs, remote); !ok {
+		return fmt.Errorf("节点 %s 的目录白名单不接受路径 %s（补目录：farm node set %s --dirs \"...\"）", node, remote, node)
+	}
+	sum, err := fileSHA256(local)
+	if err != nil {
+		return fmt.Errorf("计算本地文件摘要失败: %w", err)
+	}
+	cert, fp, err := newEphemeralCert()
+	if err != nil {
+		return fmt.Errorf("生成临时证书失败: %w", err)
+	}
+	rawLn, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		return fmt.Errorf("本机起监听失败: %w", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	host := advertise
-	if host == "" {
-		ip, derr := localOutboundIP(c.Base())
-		if derr != nil {
-			return fmt.Errorf("推算节点该访问的本机地址失败（可加 --advertise 指定）: %w", derr)
-		}
-		host = ip
-	}
-	hostPort := host
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		hostPort = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
+	port := rawLn.Addr().(*net.TCPAddr).Port
+	hostPort, err := directHostPort(c, advertise, port)
+	if err != nil {
+		_ = rawLn.Close()
+		return err
 	}
 	token := randHex(16)
-	u := fmt.Sprintf("http://%s/d/%s/%s", hostPort, token, url.PathEscape(filepath.Base(local)))
+	u := fmt.Sprintf("https://%s/d/%s/%s", hostPort, token, url.PathEscape(filepath.Base(local)))
 
 	done := make(chan struct{}, 1)
 	started := make(chan struct{}, 1)
 	var gateTripped atomic.Bool
+	tlsLn := tls.NewListener(rawLn, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
 	srv := &http.Server{
 		Handler:           withStartSignal(oneShotFileHandler(local, token, done), started),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go func() { _ = srv.Serve(ln) }()
+	go func() { _ = srv.Serve(tlsLn) }()
 	stopTimer := time.AfterFunc(serveTTL(fi.Size()), func() { _ = srv.Close() })
 	defer stopTimer.Stop()
 	defer func() { _ = srv.Close() }()
+	stop := make(chan struct{})
+	defer close(stop)
+	// 请求处理完就关监听，不再接受新连接；调用方提前返回时也不会留下阻塞的 goroutine。
+	go func() {
+		select {
+		case <-done:
+		case <-stop:
+		}
+		_ = tlsLn.Close()
+	}()
 
 	// 连接门禁：节点迟迟不来拉，就当场关服务并回退，别干等 --timeout。
 	go func() {
@@ -118,17 +208,22 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 
 	ctx, cancel := g.ctx()
 	defer cancel()
-	// --timeout 是「作业」超时；直连的大文件还得按体积放大 curl 的 --max-time，
-	// 否则 3 GB 的文件会在 600 秒被 curl 自己掐断，然后白白回退 hub。
+	// --timeout 是「作业」超时；大文件按体积放大，否则 3 GB 的文件会在 600 秒被掐断。
 	eff := timeout
 	if need := int(fi.Size()/(2<<20)) + 180; need > eff {
 		eff = need
 	}
-	cmd := remotePullCommand(osName, remote, u, eff)
 	resp, err := c.Submit(ctx, protocol.SubmitRequest{
 		TargetNode: node,
-		Kind:       protocol.KindShell,
-		Cmd:        cmd,
+		Kind:       protocol.KindDirect,
+		RemotePath: remote,
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectFetch,
+			URL:            u,
+			TLSFingerprint: fp,
+			SHA256:         sum,
+			Size:           fi.Size(),
+		},
 		TimeoutSec: eff,
 	})
 	if err != nil {
@@ -154,21 +249,27 @@ func fsPutDirect(g globals, c *Client, node, local, remote, advertise string, ti
 	if g.json {
 		return emitJSON(map[string]any{
 			"job_id": resp.JobID, "local": local, "remote": remote,
-			"bytes": got, "via": "direct", "url": u,
+			"bytes": got, "via": "direct",
 		})
 	}
 	fmt.Printf("%s → %s:%s（%d 字节，direct 直传）\n", local, node, remote, got)
 	return nil
 }
 
-// oneShotFileHandler 只认带正确令牌的那一条路径，服务成功一次就通知调用方收摊。
+// oneShotFileHandler 只认带正确令牌的那一条路径，且只能成功消费一次。
 func oneShotFileHandler(path, token string, done chan<- struct{}) http.Handler {
+	gate := &oneShotGate{done: done}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/d/" + token + "/"
 		if !strings.HasPrefix(r.URL.Path, want) || r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.NotFound(w, r)
 			return
 		}
+		if !gate.acquire() {
+			http.Error(w, "一次性传输端点已使用", http.StatusGone)
+			return
+		}
+		defer gate.finish()
 		f, err := os.Open(path)
 		if err != nil {
 			http.Error(w, "本地文件读不到", http.StatusInternalServerError)
@@ -186,10 +287,6 @@ func oneShotFileHandler(path, token string, done chan<- struct{}) http.Handler {
 			if _, err := io.Copy(w, f); err != nil {
 				return
 			}
-		}
-		select {
-		case done <- struct{}{}:
-		default:
 		}
 	})
 }
@@ -218,72 +315,68 @@ func localOutboundIP(hubBase string) (string, error) {
 	return la.IP.String(), nil
 }
 
-func remotePullCommand(osName, remote, u string, timeout int) string {
-	if osName == "windows" {
-		tmp := `$env:TEMP\farm-pull-` + randHex(4) + `.bin`
-		return fmt.Sprintf(
-			`curl.exe -fsS --max-time %d -o "%s" "%s"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Move-Item -LiteralPath "%s" -Destination "%s" -Force; (Get-Item -LiteralPath "%s").Length`,
-			timeout, tmp, u, tmp, remote, remote)
-	}
-	tmp := "/tmp/farm-pull-" + randHex(4) + ".bin"
-	q := shellQuote(tmp)
-	r := shellQuote(remote)
-	return fmt.Sprintf("curl -fsS --max-time %d -o %s %s && mv -f %s %s && stat -c %%s %s",
-		timeout, q, shellQuote(u), q, r, r)
-}
-
 // fsGetDirect 让目标节点把文件直接推给本机，字节不经过 hub。
 //
-// 与 put 对称：本机起一次性「只收一次」的端点，节点主动 PUT 上来。
+// 与 put 对称：本机起一次性 HTTPS「只收一次」端点，节点在本机校验路径后 PUT 上来。
 // 落盘先写 .farm.tmp.<token>，字节数核对通过才原子 rename 到目标路径。
 func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, timeout int) error {
-	osName, dirs, err := nodeInfo(c, node)
+	_, dirs, err := nodeInfo(c, node)
 	if err != nil {
 		return err
 	}
-	// 读侧同样补 allowed_dirs：direct 走 shell，hub 的校验管不到。
-	if len(dirs) > 0 {
-		if _, ok := pathx.AnyWithin(dirs, remote); !ok {
-			return fmt.Errorf("节点 %s 的目录白名单不接受路径 %s（补目录：farm node set %s --dirs \"...\"）", node, remote, node)
-		}
+	// 读侧同样明确空白名单 = 禁止；最终授权仍在 Agent。
+	if len(dirs) == 0 {
+		return fmt.Errorf("节点 %s 未配置受管目录，禁止文件操作（补目录：farm node set %s --dirs \"...\"）", node, node)
+	}
+	if _, ok := pathx.AnyWithin(dirs, remote); !ok {
+		return fmt.Errorf("节点 %s 的目录白名单不接受路径 %s（补目录：farm node set %s --dirs \"...\"）", node, remote, node)
 	}
 
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	cert, fp, err := newEphemeralCert()
+	if err != nil {
+		return fmt.Errorf("生成临时证书失败: %w", err)
+	}
+	rawLn, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		return fmt.Errorf("本机起监听失败: %w", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	host := advertise
-	if host == "" {
-		ip, derr := localOutboundIP(c.Base())
-		if derr != nil {
-			return fmt.Errorf("推算节点该访问的本机地址失败（可加 --advertise 指定）: %w", derr)
-		}
-		host = ip
-	}
-	hostPort := host
-	if _, _, err := net.SplitHostPort(host); err != nil {
-		hostPort = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
+	port := rawLn.Addr().(*net.TCPAddr).Port
+	hostPort, err := directHostPort(c, advertise, port)
+	if err != nil {
+		_ = rawLn.Close()
+		return err
 	}
 	token := randHex(16)
-	u := fmt.Sprintf("http://%s/u/%s/%s", hostPort, token, url.PathEscape(filepath.Base(remote)))
+	u := fmt.Sprintf("https://%s/u/%s/%s", hostPort, token, url.PathEscape(filepath.Base(remote)))
 
 	tmp := local + ".farm.tmp." + token
 	done := make(chan struct{}, 1)
 	started := make(chan struct{}, 1)
 	var gateTripped atomic.Bool
-	var got int64
+	var got atomic.Int64
+	tlsLn := tls.NewListener(rawLn, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
 	srv := &http.Server{
-		Handler: withStartSignal(oneShotUploadHandler(tmp, token, done, &got), started),
-		// 大文件上传要慢慢收，别让默认超时把连接掐了。
+		Handler:           withStartSignal(oneShotUploadHandler(tmp, token, done, &got), started),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0,
 	}
-	go func() { _ = srv.Serve(ln) }()
+	go func() { _ = srv.Serve(tlsLn) }()
 	stopTimer := time.AfterFunc(6*time.Hour, func() { _ = srv.Close() })
 	defer stopTimer.Stop()
 	defer func() { _ = srv.Close() }()
 	defer os.Remove(tmp)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-done:
+		case <-stop:
+		}
+		_ = tlsLn.Close()
+	}()
 
 	go func() {
 		select {
@@ -296,18 +389,25 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 
 	ctx, cancel := g.ctx()
 	defer cancel()
-	// 先问节点要体积，按同样口径放大超时（拿不到就按 --timeout 走）。
+	// 先问节点要体积（结构化 stat），按同样口径放大超时（拿不到就按 --timeout 走）。
+	var wantSize int64
 	eff := timeout
-	if n := remoteFileSize(c, node, osName, remote); n > 0 {
+	if n := remoteFileSize(c, node, remote); n > 0 {
+		wantSize = n
 		if need := int(n/(2<<20)) + 180; need > eff {
 			eff = need
 		}
 	}
-	cmd := remotePushCommand(osName, remote, u, eff)
 	resp, err := c.Submit(ctx, protocol.SubmitRequest{
 		TargetNode: node,
-		Kind:       protocol.KindShell,
-		Cmd:        cmd,
+		Kind:       protocol.KindDirect,
+		RemotePath: remote,
+		Direct: &protocol.DirectSpec{
+			Op:             protocol.DirectSend,
+			URL:            u,
+			TLSFingerprint: fp,
+			Size:           wantSize,
+		},
 		TimeoutSec: eff,
 	})
 	if err != nil {
@@ -323,8 +423,7 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 		}
 		return directJobFailure("取文件", node, j)
 	}
-	// 远端命令已经返回 200 并不代表本机读到了 handler 写下的 got；等它的完成信号，
-	// 避免和上传 goroutine 抢着读 got（race），也确认落盘的临时文件存在。
+	// 远端任务返回成功不代表本机 handler 已经写完；等完成信号再核对字节数。
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -334,16 +433,16 @@ func fsGetDirect(g globals, c *Client, node, remote, local, advertise string, ti
 	if perr != nil {
 		return fmt.Errorf("节点没有回报字节数，无法确认完整性: %q", j.Summary)
 	}
-	if err := finalizeDirectDownload(tmp, local, got, want); err != nil {
+	if err := finalizeDirectDownload(tmp, local, got.Load(), want); err != nil {
 		return err
 	}
 	if g.json {
 		return emitJSON(map[string]any{
 			"job_id": resp.JobID, "local": local, "remote": remote,
-			"bytes": got, "via": "direct", "url": u,
+			"bytes": got.Load(), "via": "direct",
 		})
 	}
-	fmt.Printf("%s:%s → %s（%d 字节，direct 直传）\n", node, remote, local, got)
+	fmt.Printf("%s:%s → %s（%d 字节，direct 直传）\n", node, remote, local, got.Load())
 	return nil
 }
 
@@ -359,14 +458,20 @@ func finalizeDirectDownload(tmp, local string, got, want int64) error {
 	return nil
 }
 
-// oneShotUploadHandler 只认带正确令牌的那一条 PUT 路径，收满一次就收摊。
-func oneShotUploadHandler(tmp, token string, done chan<- struct{}, got *int64) http.Handler {
+// oneShotUploadHandler 只认带正确令牌的那一条 PUT 路径，且只能消费一次。
+func oneShotUploadHandler(tmp, token string, done chan<- struct{}, got *atomic.Int64) http.Handler {
+	gate := &oneShotGate{done: done}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "/u/" + token + "/"
 		if !strings.HasPrefix(r.URL.Path, want) || r.Method != http.MethodPut {
 			http.NotFound(w, r)
 			return
 		}
+		if !gate.acquire() {
+			http.Error(w, "一次性传输端点已使用", http.StatusGone)
+			return
+		}
+		defer gate.finish()
 		f, err := os.Create(tmp)
 		if err != nil {
 			http.Error(w, "本机写不了临时文件", http.StatusInternalServerError)
@@ -377,30 +482,26 @@ func oneShotUploadHandler(tmp, token string, done chan<- struct{}, got *int64) h
 			cerr = e
 		}
 		if cerr != nil {
+			_ = os.Remove(tmp)
 			http.Error(w, "接收中断", http.StatusInternalServerError)
 			return
 		}
-		*got = n
-		select {
-		case done <- struct{}{}:
-		default:
-		}
+		got.Store(n)
 		w.WriteHeader(http.StatusOK)
 	})
 }
 
-// remoteFileSize 问节点要一个文件的字节数，拿不到返回 -1（调用方按默认超时处理）。
-func remoteFileSize(c *Client, node, osName, remote string) int64 {
+// remoteFileSize 问节点要一个文件的字节数（结构化 direct stat），拿不到返回 -1。
+// 不再拼接 PowerShell / stat 命令，路径只走 RemotePath 字段。
+func remoteFileSize(c *Client, node, remote string) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	var cmd string
-	if osName == "windows" {
-		cmd = fmt.Sprintf(`try { (Get-Item -LiteralPath "%s").Length } catch { exit 1 }`, remote)
-	} else {
-		cmd = "stat -c %s " + shellQuote(remote)
-	}
 	resp, err := c.Submit(ctx, protocol.SubmitRequest{
-		TargetNode: node, Kind: protocol.KindShell, Cmd: cmd, TimeoutSec: 15,
+		TargetNode: node,
+		Kind:       protocol.KindDirect,
+		RemotePath: remote,
+		Direct:     &protocol.DirectSpec{Op: protocol.DirectStat},
+		TimeoutSec: 15,
 	})
 	if err != nil {
 		return -1
@@ -414,17 +515,6 @@ func remoteFileSize(c *Client, node, osName, remote string) int64 {
 		return -1
 	}
 	return n
-}
-
-func remotePushCommand(osName, remote, u string, timeout int) string {
-	if osName == "windows" {
-		return fmt.Sprintf(
-			`curl.exe -fsS --max-time %d -T "%s" "%s"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; (Get-Item -LiteralPath "%s").Length`,
-			timeout, remote, u, remote)
-	}
-	r := shellQuote(remote)
-	return fmt.Sprintf("curl -fsS --max-time %d -T %s %s && stat -c %%s %s",
-		timeout, r, shellQuote(u), r)
 }
 
 func nodeInfo(c *Client, node string) (string, []string, error) {
@@ -467,7 +557,7 @@ func lastIntLine(s string) string {
 }
 
 // directJobFailure 把远端 job 的完整失败信息交给使用者，而不是只说一句「直传失败」。
-// 这样 NAT、防火墙、curl 超时、落盘失败等都能直接看到；日志过长时仍给完整日志路径。
+// 这样 NAT、防火墙、超时、落盘失败等都能直接看到；日志过长时仍给完整日志路径。
 func directJobFailure(action, node string, j protocol.JobView) error {
 	reason := string(j.TermReason)
 	if reason == "" {

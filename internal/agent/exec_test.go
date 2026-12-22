@@ -23,11 +23,12 @@ func testLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, ni
 func testAgent(t *testing.T) *Agent {
 	t.Helper()
 	a, err := New(Options{
-		Hub:     "wss://127.0.0.1:1",
-		NodeID:  "test-node",
-		Token:   "test-token",
-		WorkDir: t.TempDir(),
-		Version: "test",
+		Hub:         "wss://127.0.0.1:1",
+		NodeID:      "test-node",
+		Token:       "test-token",
+		Fingerprint: testFP1,
+		WorkDir:     t.TempDir(),
+		Version:     "test",
 	}, testLog())
 	if err != nil {
 		t.Fatalf("初始化 agent 失败: %v", err)
@@ -71,12 +72,28 @@ func TestExec_MissingCwdFailsFast(t *testing.T) {
 	a := testAgent(t)
 	spec := protocol.JobSpec{
 		JobID: "j-cwd", Kind: protocol.KindShell, Cmd: "echo hi",
-		Cwd: filepath.Join(a.opt.WorkDir, "no-such-dir"), Attempt: 1, LeaseToken: "l",
+		Cwd:         filepath.Join(a.opt.WorkDir, "no-such-dir"),
+		AllowedDirs: []string{a.opt.WorkDir},
+		Attempt:     1, LeaseToken: "l",
 	}
 	a.execJob(context.Background(), spec)
 	res := readPending(t, a, "j-cwd")
 	if res.Status != protocol.Failed || !strings.Contains(res.Err, "工作目录不存在") {
 		t.Fatalf("缺目录应立刻失败，实际 %s / %s", res.Status, res.Err)
+	}
+}
+
+// 空白名单明确表示禁止路径操作，不再因为「老 hub 没下发目录」而放行。
+func TestExec_EmptyWhitelistDeniesCwd(t *testing.T) {
+	a := testAgent(t)
+	spec := protocol.JobSpec{
+		JobID: "j-cwd-empty", Kind: protocol.KindShell, Cmd: "echo hi",
+		Cwd: a.opt.WorkDir, Attempt: 1, LeaseToken: "l",
+	}
+	a.execJob(context.Background(), spec)
+	res := readPending(t, a, "j-cwd-empty")
+	if res.Status != protocol.Failed || !strings.Contains(res.Err, "受管目录") {
+		t.Fatalf("空白名单应拒绝，实际 %s / %s", res.Status, res.Err)
 	}
 }
 

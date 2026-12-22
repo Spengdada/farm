@@ -451,7 +451,7 @@ namespace FarmManager
                     new RectangleF(40, 462, w - 80, 18));
 
             using (Font f = Theme.F(7.4f))
-            Theme.Str(g, "farm 1.0.0 · 需要管理员权限", f, Theme.Faint, new RectangleF(38, 510, 240, 18));
+            Theme.Str(g, "farm 1.0.1 · 需要管理员权限", f, Theme.Faint, new RectangleF(38, 510, 240, 18));
             if (errorText.Length > 0)
             {
                 using (Font f = Theme.F(8.0f))
@@ -472,7 +472,7 @@ namespace FarmManager
             using (Font f = Theme.F(7.6f))
                 Theme.Str(g, "安装目录：" + dir, f, Theme.Faint, new RectangleF(40, 350, w - 80, 18));
             using (Font f = Theme.F(7.6f))
-            Theme.Str(g, "farm 1.0.0", f, Theme.Faint, new RectangleF(38, 510, 240, 18));
+            Theme.Str(g, "farm 1.0.1", f, Theme.Faint, new RectangleF(38, 510, 240, 18));
             btnCancel.Paint(g);
             btnUninstall.Paint(g);
         }

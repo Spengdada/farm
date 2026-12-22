@@ -16,7 +16,7 @@
 #   FARM_MESH_SECRET   EasyTier 网络密钥（要出安装包就填）
 #   FARM_MESH_NAME     网络名，默认 farm
 #   FARM_PEER      EasyTier peer，分号分隔多个
-#   FARM_SKIP_VERIFY   1 = 自定义来源没有 SHA256SUMS 时显式跳过校验
+#   FARM_SKIP_VERIFY   1 = 显式跳过 SHA256 校验（仅调试；默认缺失摘要即失败）
 set -euo pipefail
 
 say() { printf '[farm] %s\n' "$*"; }
@@ -84,45 +84,76 @@ SUMS=$(mktemp)
 cleanup() { rm -f "$TMP" "$SUMS"; }
 trap cleanup EXIT
 
+verify_sha256() {
+  local file="$1" sums_file="$2" name="$3"
+  [ -s "$sums_file" ] || { echo "摘要文件为空：$sums_file" >&2; return 1; }
+  local want
+  want=$(awk -v n="$name" '$2 == n || $2 == "*" n {print $1; exit}' "$sums_file")
+  if [ -z "$want" ]; then
+    echo "SHA256SUMS 中没有 $name 的条目，拒绝安装" >&2
+    return 1
+  fi
+  if ! printf '%s' "$want" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+    echo "SHA256SUMS 中 $name 的摘要格式非法" >&2
+    return 1
+  fi
+  local got=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$file" | awk '{print $1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    got=$(shasum -a 256 "$file" | awk '{print $1}')
+  else
+    echo "缺少 sha256sum / shasum，无法校验二进制" >&2
+    return 1
+  fi
+  if [ "$(printf '%s' "$got" | tr 'A-F' 'a-f')" != "$(printf '%s' "$want" | tr 'A-F' 'a-f')" ]; then
+    echo "SHA256 校验失败：期望 $want，实际 $got" >&2
+    return 1
+  fi
+  echo "       SHA256 校验通过"
+}
+
+fetch_sums() {
+  local url="$1"
+  if ! curl -fsSL --retry 3 --connect-timeout 10 "$url" -o "$SUMS"; then
+    echo "无法下载 SHA256SUMS（$url），拒绝安装未校验的二进制" >&2
+    return 1
+  fi
+}
+
 case "$SRC" in
   http://*|https://*)
     echo "[1/4] 下载 $SRC"
-    curl -fsSL --retry 3 --connect-timeout 10 "$SRC" -o "$TMP"
-    if [ "$SRC" = "$BASE/$BIN_NAME" ]; then
-      if [ "$SKIP_VERIFY" = "1" ]; then
-        echo "      已显式设置 FARM_SKIP_VERIFY=1，跳过 SHA256 校验"
+    curl -fsSL --retry 3 --connect-timeout 10 "$SRC" -o "$TMP" || {
+      echo "下载失败：$SRC" >&2
+      exit 1
+    }
+    if [ "$SKIP_VERIFY" = "1" ]; then
+      echo "      警告：已显式设置 FARM_SKIP_VERIFY=1，跳过 SHA256 校验" >&2
+    else
+      if [ "$SRC" = "$BASE/$BIN_NAME" ]; then
+        SUMS_URL="${FARM_SHA256SUMS_URL:-$BASE/SHA256SUMS}"
       else
-        if ! curl -fsSL --retry 3 --connect-timeout 10 "$BASE/SHA256SUMS" -o "$SUMS"; then
-          echo "无法下载 SHA256SUMS，拒绝安装未校验的二进制（自定义来源可显式设 FARM_SKIP_VERIFY=1）" >&2
-          exit 1
-        fi
-        want=$(awk -v n="$BIN_NAME" '$2 == n || $2 == "*" n {print $1; exit}' "$SUMS")
-        if [ -z "$want" ]; then
-          echo "SHA256SUMS 中没有 $BIN_NAME，拒绝安装" >&2
-          exit 1
-        fi
-        got=""
-        if command -v sha256sum >/dev/null 2>&1; then
-          got=$(sha256sum "$TMP" | awk '{print $1}')
-        elif command -v shasum >/dev/null 2>&1; then
-          got=$(shasum -a 256 "$TMP" | awk '{print $1}')
-        else
-          echo "缺少 sha256sum / shasum，无法校验二进制" >&2
-          exit 1
-        fi
-        if [ "$got" != "$want" ]; then
-          echo "SHA256 校验失败：期望 $want，实际 $got" >&2
-          exit 1
-        fi
-        echo "       SHA256 校验通过"
+        SUMS_URL="${FARM_SHA256SUMS_URL:-${SRC%/*}/SHA256SUMS}"
       fi
-    elif [ "$SKIP_VERIFY" != "1" ]; then
-      echo "      自定义二进制来源，跳过 SHA256SUMS 校验（设 FARM_SKIP_VERIFY=1 可静默）" >&2
+      fetch_sums "$SUMS_URL" || exit 1
+      verify_sha256 "$TMP" "$SUMS" "$BIN_NAME" || exit 1
     fi
     ;;
   *)
     echo "[1/4] 读取 $SRC"
     cp -f "$SRC" "$TMP"
+    if [ "$SKIP_VERIFY" = "1" ]; then
+      echo "      警告：已显式设置 FARM_SKIP_VERIFY=1，跳过 SHA256 校验" >&2
+    else
+      SUMS_FILE="${FARM_SHA256SUMS:-$(dirname "$SRC")/SHA256SUMS}"
+      if [ ! -f "$SUMS_FILE" ]; then
+        echo "找不到 SHA256SUMS（$SUMS_FILE），拒绝安装未校验的二进制（调试可显式设 FARM_SKIP_VERIFY=1）" >&2
+        exit 1
+      fi
+      cp -f "$SUMS_FILE" "$SUMS"
+      verify_sha256 "$TMP" "$SUMS" "$BIN_NAME" || exit 1
+    fi
     ;;
 esac
 chmod 0755 "$TMP"

@@ -38,7 +38,7 @@
   - 配置文件泄露 ≠ 令牌泄露；但 `token.key` 和配置一起泄露就等同于明文。
   - 轮换：`farm node set <id> --rotate-token`，旧令牌立刻失效。
 - 管理令牌只在 `farm hub init` 时打印一次；CLI 存在 `~/.farm/cli.yaml`（0600）。
-- 运维密码是管理令牌之外的第二凭据：`farm hub passwd --set` 写 `operator_password_hash`（salt:SHA-256），REST 管理接口接受它，但只对 `10.144.0.0/24` 或本机回环来源生效。轮换管理令牌、改运维密码只认原管理令牌。
+- 运维密码是管理令牌之外的第二凭据：`farm hub passwd --set` 写 `operator_password_hash`（Argon2id，最低 6 位；旧 `salt:SHA-256` 哈希在登录成功后自动升级），REST 管理接口接受它，但只对 `10.144.0.0/24` 或本机回环来源生效。登录失败按来源 IP 限速（每分钟 5 次失败后返回 429，窗口到期自动恢复）；节点增删改/改名/安装包/重载/分摊开关/GC/resolve 等高危接口只认管理令牌。轮换管理令牌、改运维密码只认原管理令牌。
 - 比较全部用常量时间（`internal/secure.Equal`）。
 
 ## 传输

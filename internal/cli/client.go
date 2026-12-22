@@ -979,7 +979,12 @@ func (c *Client) FetchLog(ctx context.Context, id string) (string, error) {
 }
 
 // UploadBlob 把本地文件推给 hub，供 put 任务使用。
+// 同时声明 SHA-256，hub 校验不通过会拒绝落定，避免把坏文件当成功。
 func (c *Client) UploadBlob(ctx context.Context, jobID, localPath string) (int64, error) {
+	sum, err := fileSHA256(localPath)
+	if err != nil {
+		return 0, err
+	}
 	mk := bodyFactory(func() (io.Reader, int64, error) {
 		f, err := os.Open(localPath)
 		if err != nil {
@@ -993,7 +998,10 @@ func (c *Client) UploadBlob(ctx context.Context, jobID, localPath string) (int64
 		return f, fi.Size(), nil
 	})
 	resp, err := c.send(ctx, http.MethodPost, "/v1/blob/"+url.PathEscape(jobID),
-		map[string]string{"Content-Type": "application/octet-stream"}, mk)
+		map[string]string{
+			"Content-Type":  "application/octet-stream",
+			"X-Farm-Sha256": sum,
+		}, mk)
 	if err != nil {
 		return 0, err
 	}
@@ -1007,6 +1015,20 @@ func (c *Client) UploadBlob(ctx context.Context, jobID, localPath string) (int64
 	}
 	_ = json.Unmarshal(b, &r)
 	return r.Bytes, nil
+}
+
+// fileSHA256 计算本地文件的 SHA-256（小写十六进制）。
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // DownloadBlob 把 hub 上的结果文件取回本地。

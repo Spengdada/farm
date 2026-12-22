@@ -100,7 +100,7 @@ namespace FarmManager
             step(48, "写入桌面端配置");
             AppConfig.InstallDir = o.Dir;
             AppConfig.Port = o.Port;
-            AppConfig.Version = "1.0.0";
+            AppConfig.Version = "1.0.1";
             AppConfig.Save();
 
             step(58, "注册控制台服务");
@@ -219,7 +219,7 @@ namespace FarmManager
             using (RegistryKey k = Registry.LocalMachine.CreateSubKey(UninstallKey))
             {
                 k.SetValue("DisplayName", "全端总控");
-            k.SetValue("DisplayVersion", "1.0.0");
+            k.SetValue("DisplayVersion", "1.0.1");
                 k.SetValue("Publisher", "farm");
                 k.SetValue("InstallLocation", o.Dir);
                 k.SetValue("DisplayIcon", Path.Combine(o.Dir, "farm.ico"));

@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -20,6 +22,35 @@ func blobErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, protocol.ErrorResponse{Error: msg})
 }
 
+// blobPutErr 把 blobStore.PutFrom 的错误映射成 HTTP 状态码。
+func blobPutErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrBlobQuota):
+		blobErr(w, http.StatusInsufficientStorage, err.Error())
+	case errors.Is(err, ErrBlobTooLarge):
+		blobErr(w, http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, ErrBlobDigest):
+		blobErr(w, http.StatusBadRequest, err.Error())
+	default:
+		blobErr(w, http.StatusBadRequest, "写入失败: "+err.Error())
+	}
+}
+
+// declaredSHA 读取并校验 X-Farm-Sha256 头：空表示老客户端没带，非空必须是 64 位十六进制。
+func declaredSHA(r *http.Request) (string, bool) {
+	v := strings.TrimSpace(r.Header.Get("X-Farm-Sha256"))
+	if v == "" {
+		return "", true
+	}
+	if len(v) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(v); err != nil {
+		return "", false
+	}
+	return v, true
+}
+
 // handleBlobPut 接收 CLI 上传的待推文件（fs put）。
 func (s *Server) handleBlobPut(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
@@ -31,14 +62,19 @@ func (s *Server) handleBlobPut(w http.ResponseWriter, r *http.Request) {
 		blobErr(w, http.StatusInsufficientStorage, err.Error())
 		return
 	}
+	if r.ContentLength > maxBlobBytes {
+		blobErr(w, http.StatusRequestEntityTooLarge, ErrBlobTooLarge.Error())
+		return
+	}
+	wantSHA, ok := declaredSHA(r)
+	if !ok {
+		blobErr(w, http.StatusBadRequest, "X-Farm-Sha256 必须是 64 位十六进制 SHA-256")
+		return
+	}
 
-	n, err := s.blob.PutFrom(jobID, r.Body, maxBlobBytes)
+	n, err := s.blob.PutFrom(jobID, r.Body, maxBlobBytes, wantSHA)
 	if err != nil {
-		if err == ErrBlobQuota {
-			blobErr(w, http.StatusInsufficientStorage, err.Error())
-			return
-		}
-		blobErr(w, http.StatusBadRequest, "写入失败: "+err.Error())
+		blobPutErr(w, err)
 		return
 	}
 	if j, jerr := s.store.GetJob(r.Context(), jobID); jerr == nil {
@@ -123,14 +159,20 @@ func (s *Server) handleAgentBlobPut(w http.ResponseWriter, r *http.Request) {
 		blobErr(w, http.StatusInsufficientStorage, err.Error())
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxBlobBytes)
-	n, err := s.blob.PutFrom(jobID, r.Body, maxBlobBytes)
+	if r.ContentLength > maxBlobBytes {
+		blobErr(w, http.StatusRequestEntityTooLarge, ErrBlobTooLarge.Error())
+		return
+	}
+	wantSHA, ok := declaredSHA(r)
+	if !ok {
+		blobErr(w, http.StatusBadRequest, "X-Farm-Sha256 必须是 64 位十六进制 SHA-256")
+		return
+	}
+	// 多放 1 字节：让 PutFrom 能区分「刚好到上限」和「超限」，而不是被悄悄截断。
+	r.Body = http.MaxBytesReader(w, r.Body, maxBlobBytes+1)
+	n, err := s.blob.PutFrom(jobID, r.Body, maxBlobBytes, wantSHA)
 	if err != nil {
-		if err == ErrBlobQuota {
-			blobErr(w, http.StatusInsufficientStorage, err.Error())
-			return
-		}
-		blobErr(w, http.StatusBadRequest, "写入失败: "+err.Error())
+		blobPutErr(w, err)
 		return
 	}
 	s.log.Info("HTTP 数据面上传", "node", nodeID, "job", jobID, "bytes", n)

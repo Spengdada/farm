@@ -125,6 +125,9 @@ const (
 	CapFS     = "fs.v1"
 	CapCancel = "cancel.v1"
 	CapCwd    = "cwd.v1"
+	// CapDirect 是结构化直连文件传输能力：路径作为独立字段下发，由 agent 在本机
+	// 做路径终审并用 Go HTTP 客户端直传，不经过任何 shell 命令拼接。
+	CapDirect = "direct.v1"
 )
 
 // BaselineCaps 是 0.1.2 及更早 agent 隐含具备的能力。
@@ -138,6 +141,8 @@ func CapsForKind(k JobKind) []string {
 		return []string{CapShell}
 	case KindTail, KindGet, KindPut:
 		return []string{CapFS}
+	case KindDirect:
+		return []string{CapDirect}
 	}
 	return nil
 }
@@ -261,12 +266,34 @@ func (s JobStatus) Success() bool { return s == Done }
 type JobKind string
 
 const (
-	KindShell JobKind = "shell" // 本地命令
-	KindTail  JobKind = "tail"  // 远端读日志并本地过滤
-	KindGet   JobKind = "get"   // 拉文件
-	KindPut   JobKind = "put"   // 推文件
-	KindSync  JobKind = "sync"  // V2：目录增量同步
+	KindShell  JobKind = "shell"  // 本地命令
+	KindTail   JobKind = "tail"   // 远端读日志并本地过滤
+	KindGet    JobKind = "get"    // 拉文件
+	KindPut    JobKind = "put"    // 推文件
+	KindDirect JobKind = "direct" // 结构化直连文件操作（fetch/send/stat）
+	KindSync   JobKind = "sync"   // V2：目录增量同步
 )
+
+// DirectOp 是 direct 任务的固定操作类型。路径永远走 JobSpec.RemotePath 字段，
+// 不拼接进任何 shell 命令字符串。
+type DirectOp string
+
+const (
+	DirectFetch DirectOp = "fetch" // 节点从 URL 拉取文件并写到 RemotePath
+	DirectSend  DirectOp = "send"  // 节点把 RemotePath 推到 URL
+	DirectStat  DirectOp = "stat"  // 只查询 RemotePath 的字节数
+)
+
+// DirectSpec 是直连文件传输的结构化参数。
+// URL 含一次性随机令牌，不进 shell、不进审计/日志原文。
+// TLSFingerprint 用于钉死本机临时 HTTPS 端点的证书身份。
+type DirectSpec struct {
+	Op             DirectOp `json:"op"`
+	URL            string   `json:"url,omitempty"`
+	TLSFingerprint string   `json:"tls_fingerprint,omitempty"`
+	SHA256         string   `json:"sha256,omitempty"`
+	Size           int64    `json:"size,omitempty"`
+}
 
 // JobSpec 是派活的全部信息。agent 收到后按 attempt + LeaseToken 做防覆盖。
 type JobSpec struct {
@@ -291,6 +318,8 @@ type JobSpec struct {
 	// AllowedDirs 是受管目录清单，由 hub 从节点配置注入。
 	// agent 必须在本机用它再做一次真实路径校验，不能只信 hub。
 	AllowedDirs []string `json:"allowed_dirs,omitempty"`
+	// Direct 是 KindDirect 任务的结构化参数。
+	Direct *DirectSpec `json:"direct,omitempty"`
 }
 
 // OutputChunk 是运行中的输出片段，按 Seq 递增。
@@ -349,7 +378,9 @@ type SubmitRequest struct {
 	Lines      int     `json:"lines,omitempty"`
 	TimeoutSec int     `json:"timeout_sec,omitempty"`
 	Cwd        string  `json:"cwd,omitempty"`
-	Retryable  bool    `json:"retryable,omitempty"`
+	// Direct 是 KindDirect 任务的结构化参数（op / url / tls_fingerprint / sha256 / size）。
+	Direct    *DirectSpec `json:"direct,omitempty"`
+	Retryable bool        `json:"retryable,omitempty"`
 	// Priority 是任务优先级 1..5，默认 3（普通）；数值越高越先执行。
 	Priority int `json:"priority,omitempty"`
 	// ConfirmDanger 明确表示「这条高危命令我确认执行」。CLI 由 --yes 置位。

@@ -12,7 +12,7 @@ namespace FarmManager
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "farm-console");
         public static string InstallDir = "";
         public static int Port = 8787;
-        public static string Version = "1.0.0";
+        public static string Version = "1.0.1";
         public static string ExeDir = AppDomain.CurrentDomain.BaseDirectory;
 
         public static string IniPath { get { return Path.Combine(DataDir, "console.ini"); } }

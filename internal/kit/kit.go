@@ -18,7 +18,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
@@ -141,6 +143,15 @@ func (b *Builder) Prepare(s Spec) (*Payload, error) {
 		}
 		files["安装.cmd"] = cmd
 	}
+
+	// 安装包内所有文件生成 SHA256SUMS，安装脚本在装任何东西前先校验，
+	// 传输途中被替换或截断的包会直接失败而不是装上坏二进制。
+	var sums strings.Builder
+	for _, name := range sortedKeys(files) {
+		sum := sha256.Sum256(files[name])
+		fmt.Fprintf(&sums, "%s  %s\n", hex.EncodeToString(sum[:]), name)
+	}
+	files["SHA256SUMS"] = []byte(sums.String())
 
 	return &Payload{Name: s.fileBase(), OS: s.OS, Files: files}, nil
 }

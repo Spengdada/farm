@@ -2,12 +2,20 @@ package hub
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
 
 func newTestBlob(t *testing.T, maxMB int64) *blobStore {
 	t.Helper()
@@ -51,7 +59,7 @@ func TestBlobStore_WriteOutQuota(t *testing.T) {
 func TestBlobStore_PutFromOverwriteKeepsAccounting(t *testing.T) {
 	b := newTestBlob(t, 1)
 	first := bytes.Repeat([]byte("a"), 600<<10)
-	if _, err := b.PutFrom("j1", bytes.NewReader(first), maxBlobBytes); err != nil {
+	if _, err := b.PutFrom("j1", bytes.NewReader(first), maxBlobBytes, ""); err != nil {
 		t.Fatalf("首次上传失败: %v", err)
 	}
 	if b.used != int64(len(first)) {
@@ -60,7 +68,7 @@ func TestBlobStore_PutFromOverwriteKeepsAccounting(t *testing.T) {
 
 	// 再来一份更大的：总量还是 1 MB 以内，允许
 	second := bytes.Repeat([]byte("b"), 900<<10)
-	if _, err := b.PutFrom("j1", bytes.NewReader(second), maxBlobBytes); err != nil {
+	if _, err := b.PutFrom("j1", bytes.NewReader(second), maxBlobBytes, ""); err != nil {
 		t.Fatalf("覆盖上传失败: %v", err)
 	}
 	if b.used != int64(len(second)) {
@@ -68,11 +76,11 @@ func TestBlobStore_PutFromOverwriteKeepsAccounting(t *testing.T) {
 	}
 
 	// 再塞一个别的任务把额度占满，然后覆盖 j1 失败，j1 的旧额度必须还在账上
-	if _, err := b.PutFrom("j2", bytes.NewReader(bytes.Repeat([]byte("c"), 100<<10)), maxBlobBytes); err != nil {
+	if _, err := b.PutFrom("j2", bytes.NewReader(bytes.Repeat([]byte("c"), 100<<10)), maxBlobBytes, ""); err != nil {
 		t.Fatalf("j2 上传失败: %v", err)
 	}
 	before := b.used
-	if _, err := b.PutFrom("j1", bytes.NewReader(bytes.Repeat([]byte("d"), 2<<20)), maxBlobBytes); !errors.Is(err, ErrBlobQuota) {
+	if _, err := b.PutFrom("j1", bytes.NewReader(bytes.Repeat([]byte("d"), 2<<20)), maxBlobBytes, ""); !errors.Is(err, ErrBlobQuota) {
 		t.Fatalf("超额覆盖应报 ErrBlobQuota，实际 %v", err)
 	}
 	if b.used != before {
@@ -87,7 +95,7 @@ func TestBlobStore_PutFromOverwriteKeepsAccounting(t *testing.T) {
 // Sweep 删掉过期 blob 之后，水位必须按磁盘重算，.part 的残留不能白占额度。
 func TestBlobStore_SweepRecalculatesUsage(t *testing.T) {
 	b := newTestBlob(t, 4)
-	if _, err := b.PutFrom("old", bytes.NewReader(bytes.Repeat([]byte("a"), 100<<10)), maxBlobBytes); err != nil {
+	if _, err := b.PutFrom("old", bytes.NewReader(bytes.Repeat([]byte("a"), 100<<10)), maxBlobBytes, ""); err != nil {
 		t.Fatal(err)
 	}
 	// 造一个没人认领的 .part，模拟上传中断
@@ -115,7 +123,7 @@ func TestBlobStore_SweepRecalculatesUsage(t *testing.T) {
 // keep 回调为真的 blob 不许被清掉（排队/运行中的任务还要用）。
 func TestBlobStore_SweepKeepsInFlight(t *testing.T) {
 	b := newTestBlob(t, 4)
-	if _, err := b.PutFrom("keep", bytes.NewReader([]byte("a")), maxBlobBytes); err != nil {
+	if _, err := b.PutFrom("keep", bytes.NewReader([]byte("a")), maxBlobBytes, ""); err != nil {
 		t.Fatal(err)
 	}
 	past := time.Now().Add(-48 * time.Hour)
@@ -127,5 +135,88 @@ func TestBlobStore_SweepKeepsInFlight(t *testing.T) {
 	}
 	if _, err := b.Size("keep"); err != nil {
 		t.Fatalf("文件应还在: %v", err)
+	}
+}
+
+// 超过上限 1 字节必须明确失败，不能把截断后的内容当成功提交，也不留临时文件。
+func TestBlobStore_PutFromOversizeFailsCleanly(t *testing.T) {
+	b := newTestBlob(t, 4)
+	over := bytes.Repeat([]byte("a"), 101)
+	if _, err := b.PutFrom("big", bytes.NewReader(over), 100, ""); !errors.Is(err, ErrBlobTooLarge) {
+		t.Fatalf("超 1 字节应报 ErrBlobTooLarge，实际 %v", err)
+	}
+	if _, err := os.Stat(b.Path("big")); !os.IsNotExist(err) {
+		t.Fatal("超限失败不应留下正式文件")
+	}
+	if ents, _ := os.ReadDir(b.dir); len(ents) != 0 {
+		t.Fatalf("超限失败应清理临时文件，残留 %d 个", len(ents))
+	}
+	if b.used != 0 {
+		t.Fatalf("失败后水位应为 0，实际 %d", b.used)
+	}
+
+	// 恰好等于上限：成功，且声明摘要一致
+	exact := bytes.Repeat([]byte("b"), 100)
+	n, err := b.PutFrom("ok", bytes.NewReader(exact), 100, sha256Hex(exact))
+	if err != nil || n != 100 {
+		t.Fatalf("恰好等于上限应成功: n=%d err=%v", n, err)
+	}
+	// 大量超限
+	if _, err := b.PutFrom("huge", bytes.NewReader(bytes.Repeat([]byte("c"), 5000)), 100, ""); !errors.Is(err, ErrBlobTooLarge) {
+		t.Fatalf("大量超限应报 ErrBlobTooLarge，实际 %v", err)
+	}
+}
+
+// 声明摘要不符必须拒绝提交，且不能破坏已有文件。
+func TestBlobStore_PutFromDigestMismatch(t *testing.T) {
+	b := newTestBlob(t, 4)
+	good := []byte("hello world")
+	if _, err := b.PutFrom("j1", bytes.NewReader(good), maxBlobBytes, sha256Hex(good)); err != nil {
+		t.Fatalf("正确摘要应成功: %v", err)
+	}
+	bad := []byte("tampered")
+	if _, err := b.PutFrom("j2", bytes.NewReader(bad), maxBlobBytes, sha256Hex(good)); !errors.Is(err, ErrBlobDigest) {
+		t.Fatalf("摘要不符应报 ErrBlobDigest，实际 %v", err)
+	}
+	if _, err := os.Stat(b.Path("j2")); !os.IsNotExist(err) {
+		t.Fatal("摘要不符不应留下正式文件")
+	}
+	if b.used != int64(len(good)) {
+		t.Fatalf("水位不应变化: %d", b.used)
+	}
+}
+
+// 并发上传同一个 job：各自写独立临时文件，最终文件必须是某一份完整内容，账实一致。
+func TestBlobStore_PutFromConcurrentSameJob(t *testing.T) {
+	b := newTestBlob(t, 4)
+	p1 := bytes.Repeat([]byte("1"), 64<<10)
+	p2 := bytes.Repeat([]byte("2"), 64<<10)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, p := range [][]byte{p1, p2} {
+		wg.Add(1)
+		go func(i int, p []byte) {
+			defer wg.Done()
+			_, errs[i] = b.PutFrom("same", bytes.NewReader(p), maxBlobBytes, sha256Hex(p))
+		}(i, p)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("并发上传 %d 失败: %v", i, err)
+		}
+	}
+	got, err := os.ReadFile(b.Path("same"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, p1) && !bytes.Equal(got, p2) {
+		t.Fatalf("最终文件内容不完整（长度 %d）", len(got))
+	}
+	if b.used != int64(len(got)) {
+		t.Fatalf("水位 %d 与实际文件 %d 不一致", b.used, len(got))
+	}
+	if ents, _ := os.ReadDir(b.dir); len(ents) != 1 {
+		t.Fatalf("不应残留临时文件，实际 %d 个文件", len(ents))
 	}
 }

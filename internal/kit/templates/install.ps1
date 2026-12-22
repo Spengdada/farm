@@ -221,6 +221,21 @@ if (-not $Token) { Die 'token.txt is empty' }
 
 if ((Get-Item -LiteralPath $SrcFarm).Length -lt 1MB) { Die "farm.exe looks wrong: $SrcFarm" }
 
+$SumsFile = Join-Path $Root 'SHA256SUMS'
+if (-not (Test-Path -LiteralPath $SumsFile)) {
+  Die 'install package is incomplete, missing SHA256SUMS'
+}
+$wantFarm = ''
+foreach ($sline in (Get-Content -LiteralPath $SumsFile)) {
+  if ($sline -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq 'farm.exe') {
+    $wantFarm = $Matches[1].ToLower()
+  }
+}
+if (-not $wantFarm) { Die 'SHA256SUMS has no entry for farm.exe' }
+$gotFarm = (Get-FileHash -LiteralPath $SrcFarm -Algorithm SHA256).Hash.ToLower()
+if ($gotFarm -ne $wantFarm) { Die "SHA256 mismatch for farm.exe (expected $wantFarm, got $gotFarm)" }
+Say 'sha256    farm.exe ok'
+
 $needEt = -not $SkipMesh
 if ($needEt) {
   foreach ($f in 'easytier-core.exe', 'easytier-cli.exe', 'wintun.dll') {

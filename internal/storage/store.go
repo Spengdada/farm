@@ -63,19 +63,21 @@ var ErrNoSlot = errors.New("storage: no free slot")
 
 // JobRecord 是 jobs 表的完整行。
 type JobRecord struct {
-	JobID         string
-	BatchID       string
-	TargetNode    string
-	Pool          string
-	Kind          JobKind
-	Cmd           string
-	RemotePath    string
-	LocalPath     string
-	Grep          string
-	Lines         int
-	TimeoutSec    int
-	Priority      int
-	Cwd           string
+	JobID      string
+	BatchID    string
+	TargetNode string
+	Pool       string
+	Kind       JobKind
+	Cmd        string
+	RemotePath string
+	LocalPath  string
+	Grep       string
+	Lines      int
+	TimeoutSec int
+	Priority   int
+	Cwd        string
+	// Direct 是 KindDirect 任务的结构化参数；nil 表示其他类型任务。
+	Direct        *protocol.DirectSpec
 	RequestID     string
 	Status        JobStatus
 	TermReason    TermReason
@@ -421,13 +423,21 @@ func (s *Store) CreateJob(ctx context.Context, j JobRecord) (string, error) {
 		if priority > 5 {
 			priority = 5
 		}
+		directJSON := ""
+		if j.Direct != nil {
+			b, merr := json.Marshal(j.Direct)
+			if merr != nil {
+				return merr
+			}
+			directJSON = string(b)
+		}
 		_, err := db.ExecContext(ctx, `
 INSERT INTO jobs (job_id, batch_id, target_node, pool, kind, cmd, remote_path, local_path,
-                  grep, lines, timeout_sec, priority, cwd, request_id, status, term_reason,
+                  grep, lines, timeout_sec, priority, cwd, direct_json, request_id, status, term_reason,
                   retryable, allow_draining, attempt, lease_token, created_at, updated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			j.JobID, j.BatchID, j.TargetNode, j.Pool, string(j.Kind), j.Cmd, j.RemotePath, j.LocalPath,
-			j.Grep, j.Lines, timeout, priority, j.Cwd, j.RequestID, string(Queued), string(protocol.TermNone),
+			j.Grep, j.Lines, timeout, priority, j.Cwd, directJSON, j.RequestID, string(Queued), string(protocol.TermNone),
 			boolInt(j.Retryable), boolInt(j.AllowDraining), 0, "", now, now)
 		return err
 	})
@@ -916,17 +926,17 @@ func (s *Store) GCJobs(ctx context.Context, cutoff time.Time, statuses []JobStat
 
 const selectJobSQL = `
 SELECT job_id, batch_id, target_node, pool, kind, cmd, remote_path, local_path, grep, lines,
-       timeout_sec, priority, cwd, request_id, status, term_reason, retryable, allow_draining,
+       timeout_sec, priority, cwd, direct_json, request_id, status, term_reason, retryable, allow_draining,
        attempt, lease_token, exit_code, output_summary, output_path, created_at, updated_at, finished_at
 FROM jobs`
 
 func scanJob(r rowScanner) (JobRecord, error) {
 	var j JobRecord
-	var kind, status, reason string
+	var kind, status, reason, directJSON string
 	var retry, allowDraining int
 	var created, updated, finished int64
 	err := r.Scan(&j.JobID, &j.BatchID, &j.TargetNode, &j.Pool, &kind, &j.Cmd, &j.RemotePath,
-		&j.LocalPath, &j.Grep, &j.Lines, &j.TimeoutSec, &j.Priority, &j.Cwd, &j.RequestID,
+		&j.LocalPath, &j.Grep, &j.Lines, &j.TimeoutSec, &j.Priority, &j.Cwd, &directJSON, &j.RequestID,
 		&status, &reason, &retry, &allowDraining, &j.Attempt, &j.LeaseToken,
 		&j.ExitCode, &j.Summary, &j.LogPath, &created, &updated, &finished)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -934,6 +944,13 @@ func scanJob(r rowScanner) (JobRecord, error) {
 	}
 	if err != nil {
 		return j, err
+	}
+	if directJSON != "" {
+		var d protocol.DirectSpec
+		if err := json.Unmarshal([]byte(directJSON), &d); err != nil {
+			return j, fmt.Errorf("storage: 解析 direct_json 失败: %w", err)
+		}
+		j.Direct = &d
 	}
 	j.Kind = JobKind(kind)
 	j.Status = JobStatus(status)

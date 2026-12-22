@@ -29,7 +29,7 @@ import (
 )
 
 // Version 由 -ldflags "-X main.Version=..." 注入；裸 go build 也有合理默认。
-var Version = "1.0.0"
+var Version = "1.0.1"
 
 func main() { os.Exit(run()) }
 
@@ -207,10 +207,18 @@ func runAgent(args []string) int {
 	action := fs.String("service", "", "install / uninstall / start / stop")
 	fs.Parse(args)
 
+	if *insecure {
+		fmt.Fprintln(os.Stderr, "警告：已启用 --insecure，跳过 hub 证书指纹校验，仅限本机联调；生产环境必须配置 --fp")
+	}
+
 	// 卸载/停止只认服务名，不需要连接参数；只有真正要跑起来才校验。
 	if *action == "" || *action == "install" || *action == "start" {
 		if *hubURL == "" || *nodeID == "" || *token == "" {
-			fmt.Fprintln(os.Stderr, "用法：farm agent --hub <url[,url...]> --node <id> --token <token> [--fp <指纹>] [--service install]")
+			fmt.Fprintln(os.Stderr, "用法：farm agent --hub <url[,url...]> --node <id> --token <token> --fp <指纹> [--service install]")
+			return 2
+		}
+		if !*insecure && strings.TrimSpace(*fp) == "" {
+			fmt.Fprintln(os.Stderr, "缺少 --fp：正常模式必须配置 hub 证书指纹；仅本机联调可显式加 --insecure")
 			return 2
 		}
 	}

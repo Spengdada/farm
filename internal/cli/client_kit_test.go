@@ -106,8 +106,12 @@ func TestMakeKit_LocalDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count != 9 {
-		t.Fatalf("Linux 装机包应 9 个文件，实际 %d", count)
+	if count != 10 {
+		t.Fatalf("Linux 装机包应 10 个文件（含 SHA256SUMS），实际 %d", count)
+	}
+	sums, err := os.ReadFile(filepath.Join(path, "SHA256SUMS"))
+	if err != nil || !strings.Contains(string(sums), "  farm-linux-amd64\n") {
+		t.Fatalf("装机包应带 SHA256SUMS 且包含 farm-linux-amd64: %v %q", err, sums)
 	}
 	if b, err := os.ReadFile(filepath.Join(path, "token.txt")); err != nil || strings.TrimSpace(string(b)) != "tok-test" {
 		t.Fatalf("token.txt 没带上身份：%v", err)

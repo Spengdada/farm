@@ -1,11 +1,13 @@
 package hub
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -122,7 +124,7 @@ func defaultTimeout(k protocol.JobKind) int {
 	switch k {
 	case protocol.KindTail:
 		return 120
-	case protocol.KindGet, protocol.KindPut:
+	case protocol.KindGet, protocol.KindPut, protocol.KindDirect:
 		return 600
 	default:
 		return 300
@@ -132,10 +134,63 @@ func defaultTimeout(k protocol.JobKind) int {
 // validKind 是白名单。新增 kind 必须同时加能力标签，否则老 agent 会误执行。
 func validKind(k protocol.JobKind) bool {
 	switch k {
-	case protocol.KindShell, protocol.KindTail, protocol.KindGet, protocol.KindPut:
+	case protocol.KindShell, protocol.KindTail, protocol.KindGet, protocol.KindPut, protocol.KindDirect:
 		return true
 	}
 	return false
+}
+
+// validHex64 校验 64 位十六进制摘要/指纹（允许冒号与空格分隔）。
+func validHex64(s string) bool {
+	s = strings.NewReplacer(":", "", " ", "").Replace(strings.TrimSpace(s))
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// validateDirectSpec 校验结构化直连参数。传输端点必须是带证书指纹的临时 HTTPS，
+// 不接受明文 HTTP 或缺失指纹的降级。
+func validateDirectSpec(d *protocol.DirectSpec, remotePath string) error {
+	if strings.TrimSpace(remotePath) == "" {
+		return errors.New("direct 任务缺少 remote_path")
+	}
+	if d == nil {
+		return errors.New("direct 任务缺少 direct 参数")
+	}
+	switch d.Op {
+	case protocol.DirectStat:
+		if d.URL != "" {
+			return errors.New("direct stat 操作不应携带 url")
+		}
+	case protocol.DirectFetch, protocol.DirectSend:
+		u, err := url.Parse(d.URL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return errors.New("direct 传输只接受 https:// 临时端点")
+		}
+		if !validHex64(d.TLSFingerprint) {
+			return errors.New("direct 传输必须携带合法的 TLS 证书指纹")
+		}
+		if d.Size < 0 {
+			return errors.New("direct size 非法")
+		}
+		if d.SHA256 != "" && !validHex64(d.SHA256) {
+			return errors.New("direct sha256 非法")
+		}
+	default:
+		return fmt.Errorf("不支持的 direct 操作 %q", d.Op)
+	}
+	return nil
+}
+
+// submitAuditTarget 是提交类审计的摘要字段：direct 用远端路径，避免把含一次性
+// 令牌的 URL 写进审计；其他类型沿用 cmd。
+func submitAuditTarget(req protocol.SubmitRequest) string {
+	if req.Kind == protocol.KindDirect {
+		return TrimForAudit(req.RemotePath, 200)
+	}
+	return TrimForAudit(req.Cmd, 200)
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +204,16 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validKind(req.Kind) {
 		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{
-			Error: fmt.Sprintf("不支持的任务类型 %q（只接受 shell / tail / get / put）", req.Kind)})
+			Error: fmt.Sprintf("不支持的任务类型 %q（只接受 shell / tail / get / put / direct）", req.Kind)})
+		return
+	}
+	if req.Kind == protocol.KindDirect {
+		if err := validateDirectSpec(req.Direct, req.RemotePath); err != nil {
+			writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{Error: err.Error()})
+			return
+		}
+	} else if req.Direct != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{Error: "只有 direct 任务可以携带 direct 参数"})
 		return
 	}
 	if req.TimeoutSec <= 0 {
@@ -232,7 +296,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 文件类任务必须先过目录白名单；agent 侧还会再做一次真实路径校验。
-	if req.Kind == protocol.KindGet || req.Kind == protocol.KindPut || req.Kind == protocol.KindTail {
+	if req.Kind == protocol.KindGet || req.Kind == protocol.KindPut || req.Kind == protocol.KindTail || req.Kind == protocol.KindDirect {
 		if !nc.DirAllowed(req.RemotePath) {
 			writeJSON(w, http.StatusForbidden, protocol.ErrorResponse{
 				Error: fmt.Sprintf("节点 %s 的目录白名单不接受路径 %s（补目录：farm node set %s --dirs \"...\"）",
@@ -260,6 +324,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		TimeoutSec:    req.TimeoutSec,
 		Priority:      req.Priority,
 		Cwd:           req.Cwd,
+		Direct:        req.Direct,
 		RequestID:     strings.TrimSpace(req.RequestID),
 		Retryable:     req.Retryable,
 		AllowDraining: req.AllowDraining,
@@ -280,7 +345,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.store.Audit(r.Context(), "cli", target, "submit", TrimForAudit(req.Cmd, 200), "queued")
+	s.store.Audit(r.Context(), "cli", target, "submit", submitAuditTarget(req), "queued")
 	s.log.Info("已入队", "job", jobID, "node", target, "kind", req.Kind, "timeout", req.TimeoutSec)
 	go s.dispatch(target)
 

@@ -2,19 +2,22 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spengdada/farm/internal/protocol"
 )
 
-// 一次性服务只认带正确令牌的路径：令牌错、路径错、方法错都必须 404，
-// 否则等于在本机开了一个谁都能读的匿名文件服务。
-func TestOneShotFileHandler_TokenGate(t *testing.T) {
+// 一次性服务只认带正确令牌的那一条路径：令牌错、路径错、方法错都必须 404，
+// 且不能消耗掉唯一一次机会；正确请求成功后第二次访问必须失败。
+func TestOneShotFileHandler_TokenGateAndSingleUse(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "payload.bin")
 	body := bytes.Repeat([]byte("abc"), 1000)
@@ -25,46 +28,150 @@ func TestOneShotFileHandler_TokenGate(t *testing.T) {
 	done := make(chan struct{}, 1)
 	h := oneShotFileHandler(path, "tok-1234", done)
 
-	cases := []struct {
+	bad := []struct {
 		method, target string
-		want           int
 	}{
-		{"GET", "/d/tok-1234/payload.bin", http.StatusOK},
-		{"GET", "/d/wrong/payload.bin", http.StatusNotFound},
-		{"GET", "/payload.bin", http.StatusNotFound},
-		{"POST", "/d/tok-1234/payload.bin", http.StatusNotFound},
-		{"HEAD", "/d/tok-1234/payload.bin", http.StatusOK},
+		{"GET", "/d/wrong/payload.bin"},
+		{"GET", "/payload.bin"},
+		{"POST", "/d/tok-1234/payload.bin"},
+		{"PUT", "/d/tok-1234/payload.bin"},
 	}
-	for _, c := range cases {
+	for _, c := range bad {
 		r := httptest.NewRequest(c.method, c.target, nil)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != c.want {
-			t.Fatalf("%s %s => %d, want %d", c.method, c.target, w.Code, c.want)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s %s => %d, want 404", c.method, c.target, w.Code)
 		}
-		if c.want == http.StatusOK && c.method == "GET" && !bytes.Equal(w.Body.Bytes(), body) {
-			t.Fatalf("内容不一致: %d vs %d 字节", w.Body.Len(), len(body))
-		}
+	}
+	// 上面那些探测都不该消耗唯一一次机会
+	r := httptest.NewRequest("GET", "/d/tok-1234/payload.bin", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("正确请求应 200，得到 %d", w.Code)
+	}
+	if !bytes.Equal(w.Body.Bytes(), body) {
+		t.Fatalf("内容不一致: %d vs %d 字节", w.Body.Len(), len(body))
 	}
 	select {
 	case <-done:
 	default:
 		t.Fatalf("服务成功后应通知调用方收摊")
 	}
+
+	// 第二次访问必须失败
+	r2 := httptest.NewRequest("GET", "/d/tok-1234/payload.bin", nil)
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusGone {
+		t.Fatalf("重复访问应 410，得到 %d", w2.Code)
+	}
 }
 
-func TestRemotePullCommand(t *testing.T) {
-	win := remotePullCommand("windows", `D:\farm-work\x.bin`, "http://10.144.0.10:1234/d/t/x.bin", 600)
-	for _, want := range []string{"curl.exe", "Move-Item", `D:\farm-work\x.bin`, "Get-Item"} {
-		if !strings.Contains(win, want) {
-			t.Fatalf("Windows 命令缺 %q: %s", want, win)
-		}
+// 并发请求只能有一个进入，其余必须失败。
+func TestOneShotFileHandler_ConcurrentOnlyOneWins(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "payload.bin")
+	body := bytes.Repeat([]byte("z"), 4096)
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	lin := remotePullCommand("linux", "/var/lib/farm/work/x.bin", "http://10.144.0.10:1234/d/t/x.bin", 600)
-	for _, want := range []string{"curl -fsS", "mv -f", "stat -c %s", "/var/lib/farm/work/x.bin"} {
-		if !strings.Contains(lin, want) {
-			t.Fatalf("Linux 命令缺 %q: %s", want, lin)
-		}
+	done := make(chan struct{}, 1)
+	h := oneShotFileHandler(path, "tok", done)
+
+	var ok, gone atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest("GET", "/d/tok/payload.bin", nil)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			switch w.Code {
+			case http.StatusOK:
+				ok.Add(1)
+			case http.StatusGone:
+				gone.Add(1)
+			default:
+				t.Errorf("意外状态码 %d", w.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok.Load() != 1 || gone.Load() != 7 {
+		t.Fatalf("并发访问应恰好 1 成功 7 失败，实际 ok=%d gone=%d", ok.Load(), gone.Load())
+	}
+}
+
+// 上传端点同样是一次性：第一次 PUT 收完，重复 PUT 必须失败，字节数记录正确。
+func TestOneShotUploadHandler_SingleUse(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "up.tmp")
+	done := make(chan struct{}, 1)
+	var got atomic.Int64
+	h := oneShotUploadHandler(tmp, "tok-u", done, &got)
+
+	payload := bytes.Repeat([]byte("u"), 2048)
+	r := httptest.NewRequest("PUT", "/u/tok-u/name.bin", bytes.NewReader(payload))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("首次 PUT 应 200，得到 %d", w.Code)
+	}
+	if got.Load() != int64(len(payload)) {
+		t.Fatalf("字节数不对: %d", got.Load())
+	}
+	if b, err := os.ReadFile(tmp); err != nil || !bytes.Equal(b, payload) {
+		t.Fatalf("落盘内容不对: %v", err)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("完成后应通知调用方")
+	}
+
+	r2 := httptest.NewRequest("PUT", "/u/tok-u/name.bin", bytes.NewReader(payload))
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusGone {
+		t.Fatalf("重复 PUT 应 410，得到 %d", w2.Code)
+	}
+	// 错误路径不能消耗机会（在另一个 handler 上验证）
+	done2 := make(chan struct{}, 1)
+	var got2 atomic.Int64
+	h2 := oneShotUploadHandler(filepath.Join(dir, "up2.tmp"), "tok-2", done2, &got2)
+	r3 := httptest.NewRequest("PUT", "/u/wrong/name.bin", bytes.NewReader(payload))
+	w3 := httptest.NewRecorder()
+	h2.ServeHTTP(w3, r3)
+	if w3.Code != http.StatusNotFound {
+		t.Fatalf("错误令牌应 404，得到 %d", w3.Code)
+	}
+	r4 := httptest.NewRequest("PUT", "/u/tok-2/name.bin", bytes.NewReader(payload))
+	w4 := httptest.NewRecorder()
+	h2.ServeHTTP(w4, r4)
+	if w4.Code != http.StatusOK {
+		t.Fatalf("错误令牌探测后正确请求仍应 200，得到 %d", w4.Code)
+	}
+}
+
+// 临时证书指纹必须与证书 DER 的 SHA-256 一致，且每次传输都是新证书。
+func TestEphemeralCertFingerprint(t *testing.T) {
+	c1, fp1, err := newEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(c1.Certificate[0])
+	if normalizeFP(fp1) != normalizeFP(formatCertFP(sum[:])) {
+		t.Fatalf("指纹不一致: %s", fp1)
+	}
+	_, fp2, err := newEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("每次传输都应生成新的临时证书")
 	}
 }
 

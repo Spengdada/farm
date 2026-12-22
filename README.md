@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-2F7BF6?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-2F7BF6?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/Windows%20%7C%20Linux-111827?style=flat-square">
   <img alt="Single binary" src="https://img.shields.io/badge/single%20binary-~15%20MB-16A34A?style=flat-square">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-16%20tools-8B5CF6?style=flat-square">
@@ -184,4 +184,4 @@ tools/             安装、部署脚本
 
 ## 状态
 
-1.0.0：单 hub、Windows / Linux agent、浏览器面板、安装包生成、调度与优先级、审计与脱敏、MCP server。发布记录见 [CHANGELOG.md](CHANGELOG.md)。
+1.0.1：单 hub、Windows / Linux agent、浏览器面板、安装包生成、调度与优先级、审计与脱敏、MCP server。发布记录见 [CHANGELOG.md](CHANGELOG.md)。

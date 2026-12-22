@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,25 @@ func New(opt Options, log *slog.Logger) (*Agent, error) {
 	} else {
 		opt.Fingerprints = splitList([]string{opt.Fingerprint})
 	}
+	// 默认安全：正常模式必须钉死 hub 证书指纹，不因配置缺失自动降级。
+	// 只有用户显式 --insecure 才进入调试模式。
+	if opt.Insecure {
+		opt.Fingerprints = nil
+		if log != nil {
+			log.Warn("⚠ 已启用 --insecure：跳过 hub 证书指纹校验，仅限本机联调；生产环境必须配置 --fp")
+		}
+	} else {
+		if len(opt.Fingerprints) == 0 {
+			return nil, errors.New("agent: 必须配置 hub 证书指纹（--fp <SHA-256>）；仅本机联调可显式加 --insecure")
+		}
+		for i, f := range opt.Fingerprints {
+			canon, ok := canonicalFP(f)
+			if !ok {
+				return nil, fmt.Errorf("agent: 证书指纹格式非法 %q（需要 64 位十六进制 SHA-256）", f)
+			}
+			opt.Fingerprints[i] = canon
+		}
+	}
 	if opt.WorkDir == "" {
 		opt.WorkDir = "work"
 	}
@@ -137,7 +157,7 @@ func (a *Agent) hubList() []string {
 
 // fpFor 取某个 hub 的证书指纹：指纹表与地址表按位置对齐；只给一个时全体共用。
 func (a *Agent) fpFor(url string) string {
-	if len(a.opt.Fingerprints) == 0 {
+	if a.opt.Insecure || len(a.opt.Fingerprints) == 0 {
 		return ""
 	}
 	if len(a.opt.Fingerprints) == 1 {
@@ -263,9 +283,15 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) dialer(fp string) (websocket.Dialer, error) {
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
-	want := normalizeFP(fp)
-	if want != "" && !a.opt.Insecure {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if a.opt.Insecure {
+		tlsCfg.InsecureSkipVerify = true
+	} else {
+		want, ok := canonicalFP(fp)
+		if !ok {
+			return websocket.Dialer{}, errors.New("agent: 缺少合法的 hub 证书指纹，拒绝建立连接（调试请显式加 --insecure）")
+		}
+		tlsCfg.InsecureSkipVerify = true // 只跳过链校验，身份由下面的指纹钉死
 		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
 				return errors.New("agent: 服务端未提供证书")
@@ -500,8 +526,24 @@ func (a *Agent) send(t protocol.MsgType, payload any) bool {
 
 func (a *Agent) nextSeq() int64 { return a.seq.Add(1) }
 
-func normalizeFP(s string) string {
-	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), " ", ""))
+// canonicalFP 把 SHA-256 指纹归一成 "AA:BB:..." 形式；格式非法返回 false。
+// 接受带冒号/不带冒号、大小写、sha256: 前缀。
+func canonicalFP(s string) (string, bool) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.TrimPrefix(s, "sha256:")
+	s = strings.NewReplacer(":", "", " ", "").Replace(s)
+	if len(s) != 64 {
+		return "", false
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return "", false
+	}
+	parts := make([]string, len(b))
+	for i, v := range b {
+		parts[i] = strings.ToUpper(hex.EncodeToString([]byte{v}))
+	}
+	return strings.Join(parts, ":"), true
 }
 
 func parseInt(s string, def int) int {
@@ -600,7 +642,7 @@ const agentProtocolVersion = 2
 
 // agentCaps 是本版本具备的能力，hub 派发前会对照。
 func agentCaps() []string {
-	return []string{protocol.CapShell, protocol.CapFS, protocol.CapCancel, protocol.CapCwd}
+	return []string{protocol.CapShell, protocol.CapFS, protocol.CapCancel, protocol.CapCwd, protocol.CapDirect}
 }
 
 func (a *Agent) pendingChunkSweeper(ctx context.Context) {

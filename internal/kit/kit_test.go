@@ -5,6 +5,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"io/fs"
 	"os"
@@ -378,5 +380,63 @@ func TestRealAssetsLocalDir(t *testing.T) {
 	t.Logf("本地拼包 %s：耗时 %.2fs、文件 %d 个、总字节 %d", filepath.Base(path), elapsed.Seconds(), len(files), total)
 	if elapsed > 2*time.Second {
 		t.Errorf("目录出包超过 2s：%s", elapsed)
+	}
+}
+
+// 装机包必须带覆盖全部文件的 SHA256SUMS，安装脚本装前校验。
+func TestPayloadSHA256SUMS(t *testing.T) {
+	b := Builder{AssetsDir: fakeAssets(t)}
+	for _, osName := range []string{"windows", "linux"} {
+		p, err := b.Prepare(spec(osName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, ok := p.Files["SHA256SUMS"]
+		if !ok {
+			t.Fatalf("%s 包缺少 SHA256SUMS", osName)
+		}
+		seen := map[string]bool{}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			parts := strings.SplitN(line, "  ", 2)
+			if len(parts) != 2 {
+				t.Fatalf("SHA256SUMS 行格式非法: %q", line)
+			}
+			sum, name := parts[0], parts[1]
+			body, ok := p.Files[name]
+			if !ok {
+				t.Fatalf("SHA256SUMS 引用了不存在的文件 %s", name)
+			}
+			got := sha256.Sum256(body)
+			if hex.EncodeToString(got[:]) != sum {
+				t.Fatalf("%s 的摘要不一致", name)
+			}
+			seen[name] = true
+		}
+		for name := range p.Files {
+			if name == "SHA256SUMS" {
+				continue
+			}
+			if !seen[name] {
+				t.Fatalf("SHA256SUMS 漏了 %s", name)
+			}
+		}
+		// 篡改二进制一个字节后，清单里的摘要必须不再匹配
+		binName := "farm.exe"
+		script := string(p.Files["install.ps1"])
+		if osName == "linux" {
+			binName = "farm-linux-amd64"
+			script = string(p.Files["install.sh"])
+			if !strings.Contains(script, "verify_sha256 farm-linux-amd64") {
+				t.Fatal("Linux 安装脚本缺少对 farm-linux-amd64 的摘要校验")
+			}
+		} else if !strings.Contains(script, "SHA256SUMS") {
+			t.Fatal("Windows 安装脚本缺少摘要校验")
+		}
+		tampered := append([]byte(nil), p.Files[binName]...)
+		tampered[0] ^= 0xff
+		got := sha256.Sum256(tampered)
+		if strings.Contains(string(raw), hex.EncodeToString(got[:])) {
+			t.Fatalf("篡改后的 %s 摘要不应出现在清单中", binName)
+		}
 	}
 }

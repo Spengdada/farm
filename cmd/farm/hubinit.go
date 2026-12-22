@@ -179,7 +179,7 @@ func runHubInit(args []string) int {
 	if *publicURL != "" {
 		loginURL = *publicURL
 	}
-	fmt.Printf("  登录 CLI：farm login %s --token %s\n", loginURL, tok)
+	fmt.Printf("  登录 CLI：farm login %s --token %s --fp %s\n", loginURL, tok, fp)
 	fmt.Printf("  farm hub --config %q\n", cfgPath)
 	fmt.Println("  浏览器打开面板：farm ui（在 hub 机器上跑，默认只监听 127.0.0.1）")
 	fmt.Println()

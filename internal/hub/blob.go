@@ -1,7 +1,9 @@
 package hub
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,12 @@ import (
 
 // ErrBlobQuota 表示 hub 的文件中转区达到配额上限。
 var ErrBlobQuota = errors.New("hub: 文件中转区已满，先清理过期 blob 再传")
+
+// ErrBlobTooLarge 表示上传内容超过单文件上限。
+var ErrBlobTooLarge = errors.New("hub: 文件超过大小上限")
+
+// ErrBlobDigest 表示上传内容与声明的 SHA-256 不一致。
+var ErrBlobDigest = errors.New("hub: 文件 SHA-256 与声明不一致")
 
 // blobStore 是 CLI 与 agent 之间的文件中转站。
 // 目录：<state_dir>/blobs，一次任务一个文件，文件名就是 job_id。
@@ -135,23 +143,41 @@ func (b *blobStore) AbortOut(jobID string) {
 	}
 }
 
-// PutFrom 接收 CLI 推来的整份文件：先写 .part，成功后原子改名。
-func (b *blobStore) PutFrom(jobID string, r io.Reader, maxBytes int64) (int64, error) {
+// PutFrom 接收整份文件：先写唯一临时文件，大小与摘要校验通过后才原子改名。
+//
+// 关键点：最多读取 maxBytes+1 字节。只读 maxBytes 的话，超限内容会被
+// io.LimitReader 悄悄截断成「刚好 maxBytes」并当成完整文件提交。
+// wantSHA 非空时校验内容 SHA-256（十六进制，大小写不敏感）。
+func (b *blobStore) PutFrom(jobID string, r io.Reader, maxBytes int64, wantSHA string) (int64, error) {
 	final := b.Path(jobID)
-	part := final + ".part"
-	f, err := os.Create(part)
+	f, err := os.CreateTemp(b.dir, ".blob-*")
 	if err != nil {
 		return 0, err
 	}
-	written, err := io.Copy(f, io.LimitReader(r, maxBytes))
-	if err != nil {
+	part := f.Name()
+	cleanup := func() {
 		_ = f.Close()
 		_ = os.Remove(part)
+	}
+
+	h := sha256.New()
+	written, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxBytes+1))
+	if written > maxBytes {
+		cleanup()
+		return written, ErrBlobTooLarge
+	}
+	if err != nil {
+		cleanup()
 		return written, err
 	}
+	if want := strings.TrimSpace(wantSHA); want != "" {
+		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want) {
+			cleanup()
+			return written, ErrBlobDigest
+		}
+	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(part)
+		cleanup()
 		return written, err
 	}
 	if err := f.Close(); err != nil {

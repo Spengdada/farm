@@ -13,7 +13,7 @@ import (
 func newTestAgent(t *testing.T) *Agent {
 	t.Helper()
 	dir := t.TempDir()
-	a, err := New(Options{NodeID: "n1", Token: "tok", Hub: "https://127.0.0.1:1", WorkDir: dir},
+	a, err := New(Options{NodeID: "n1", Token: "tok", Hub: "https://127.0.0.1:1", Fingerprint: testFP1, WorkDir: dir},
 		testLog())
 	if err != nil {
 		t.Fatalf("建 agent 失败: %v", err)

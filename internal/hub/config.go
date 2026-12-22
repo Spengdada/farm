@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/argon2"
 	"gopkg.in/yaml.v3"
 
 	"github.com/spengdada/farm/internal/acl"
@@ -345,6 +347,11 @@ func (c *Config) finalize() error {
 			// 计费节点一律不许接冗余任务，这是硬红线，不接受 yaml 覆盖。
 			n.AllowOverflow = false
 		}
+		for _, d := range n.AllowedDirs {
+			if !validAllowedDir(d) {
+				return fmt.Errorf("hub: 节点 %q 的 allowed_dirs 含非法目录 %q（必须是绝对路径，不支持 UNC）", n.ID, d)
+			}
+		}
 		if n.VIP != 0 {
 			if n.VIP < 2 || n.VIP > 254 {
 				return fmt.Errorf("hub: 节点 %q 的 vip=%d 超出 2..254（.1 是 hub）", n.ID, n.VIP)
@@ -358,28 +365,99 @@ func (c *Config) finalize() error {
 	return nil
 }
 
-// MinOperatorPasswordLen 是运维密码的最小长度。和面板登录密码保持一致。
-const MinOperatorPasswordLen = 6
+// 运维密码策略：和面板登录密码一致，最低 6 位。这是内网工具，不强制长度或
+// 字符组合；只限制最大长度，避免超长输入拖慢 Argon2id。
+const (
+	MinOperatorPasswordLen = 6
+	MaxOperatorPasswordLen = 256
+)
 
-// HashOperatorPassword 生成 salt:sha256(salt||password) 形式的加盐哈希。
+// Argon2id 参数。存储格式里带算法、版本和参数，后续调参不需要改解析逻辑。
+const (
+	argon2Time    = 3
+	argon2Memory  = 64 * 1024 // KiB
+	argon2Threads = 2
+	argon2SaltLen = 16
+	argon2KeyLen  = 32
+)
+
+// HashOperatorPassword 用 Argon2id 生成带参数的自描述哈希：
+//
+//	argon2id$v=19$m=65536,t=3,p=2$<base64 salt>$<base64 hash>
 func HashOperatorPassword(password string) (string, error) {
 	if len(password) < MinOperatorPasswordLen {
 		return "", fmt.Errorf("运维密码至少 %d 位", MinOperatorPasswordLen)
 	}
-	salt := make([]byte, 16)
+	if len(password) > MaxOperatorPasswordLen {
+		return "", fmt.Errorf("运维密码不能超过 %d 字节", MaxOperatorPasswordLen)
+	}
+	salt := make([]byte, argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append(salt, []byte(password)...))
-	return hex.EncodeToString(salt) + ":" + hex.EncodeToString(sum[:]), nil
+	key := argon2.IDKey([]byte(password), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	return fmt.Sprintf("argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, argon2Memory, argon2Time, argon2Threads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// CheckOperatorPassword 常量时间校验运维密码。
+// CheckOperatorPassword 常量时间校验运维密码（兼容旧格式）。
 func (c *Config) CheckOperatorPassword(password string) bool {
-	if c == nil || c.OperatorPasswordHash == "" || password == "" {
+	ok, _ := c.VerifyOperatorPassword(password)
+	return ok
+}
+
+// VerifyOperatorPassword 校验运维密码，并告诉调用方是否需要把旧哈希升级成 Argon2id。
+// 旧格式（salt:sha256(salt||password)）只在验证通过时返回 needsRehash=true，
+// 由 hub 在登录成功后立即重哈希并落盘。
+func (c *Config) VerifyOperatorPassword(password string) (ok bool, needsRehash bool) {
+	if c == nil || c.OperatorPasswordHash == "" || password == "" || len(password) > MaxOperatorPasswordLen {
+		return false, false
+	}
+	h := c.OperatorPasswordHash
+	if strings.HasPrefix(h, "argon2id$") {
+		return verifyArgon2id(h, password), false
+	}
+	if verifyLegacySHA256(h, password) {
+		return true, true
+	}
+	return false, false
+}
+
+// verifyArgon2id 解析并校验自描述 Argon2id 哈希；参数有边界检查，防止坏配置拖垮进程。
+func verifyArgon2id(encoded, password string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 5 || parts[0] != "argon2id" {
 		return false
 	}
-	parts := strings.SplitN(c.OperatorPasswordHash, ":", 2)
+	var version int
+	if _, err := fmt.Sscanf(parts[1], "v=%d", &version); err != nil || version != argon2.Version {
+		return false
+	}
+	var mem, t uint32
+	var p uint8
+	if _, err := fmt.Sscanf(parts[2], "m=%d,t=%d,p=%d", &mem, &t, &p); err != nil {
+		return false
+	}
+	if mem == 0 || mem > 1<<20 || t == 0 || t > 10 || p == 0 || p > 16 {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[3])
+	if err != nil || len(salt) == 0 || len(salt) > 64 {
+		return false
+	}
+	want, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil || len(want) == 0 || len(want) > 128 {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, t, mem, p, uint32(len(want)))
+	return secure.Equal(hex.EncodeToString(got), hex.EncodeToString(want))
+}
+
+// verifyLegacySHA256 校验旧版加盐 SHA-256（salt:hash），只用于兼容升级。
+func verifyLegacySHA256(encoded, password string) bool {
+	parts := strings.SplitN(encoded, ":", 2)
 	if len(parts) != 2 {
 		return false
 	}
@@ -435,6 +513,26 @@ func (c *Config) PoolMembers(pool string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// validAllowedDir 校验受管目录配置：必须是绝对路径（Unix /... 或 Windows 盘符），
+// 拒绝空值、相对路径和 UNC（\\\\server\\share / //server/share），避免语义漂移或回退到根。
+func validAllowedDir(d string) bool {
+	d = strings.TrimSpace(d)
+	if d == "" {
+		return false
+	}
+	n := pathx.Normalize(d)
+	if n == "" || strings.HasPrefix(n, "//") {
+		return false
+	}
+	if strings.HasPrefix(n, "/") {
+		return true
+	}
+	if len(n) >= 3 && n[1] == ':' && n[2] == '/' && n[0] >= 'a' && n[0] <= 'z' {
+		return true
+	}
+	return false
 }
 
 // DirAllowed 判断路径是否落在该节点的白名单内。空白名单一律拒绝。

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.1 — 2026-12-22
+
+安全与稳定性修复。CLI / hub / agent / 桌面端 / MCP server 统一版本号为 `1.0.1`。
+
+### Security
+
+- **首次登录 TLS 指纹顺序**：`farm login` 先匿名 TLS 握手取证书指纹（不发任何 HTTP 请求），与 `--fp` 比对或交互确认后才创建钉死指纹的客户端并携带管理令牌；已保存指纹后证书变化默认拒绝。
+- **Direct 文件传输重构**：新增结构化 `direct` 任务（fetch / send / stat），用户路径不再拼进 PowerShell；Agent 统一执行真实路径 / 符号链接 / Junction 校验，未配置 `allowed_dirs` 一律禁止文件读写；直连端点改为临时 HTTPS + 证书指纹钉死 + 一次性令牌原子消费。
+- **运维密码**：改用 Argon2id 存储（最低 6 位，旧 `salt:sha256` 哈希登录成功后自动升级）；登录失败按来源 IP 限速（每分钟 5 次 → 429）；节点增删改、安装包、重载等高危接口只认管理令牌。
+- **Agent 强制 Hub 指纹**：无合法 `--fp` 启动失败，仅显式 `--insecure` 允许调试并打印警告。
+- **Blob 上传校验**：检测超限、校验 SHA-256、写唯一临时文件后原子提交，失败清理临时文件。
+- **安装器与 CI**：`install-hub.sh` 与 kit 安装包强制 `SHA256SUMS` 校验（仅 `FARM_SKIP_VERIFY=1` 可显式跳过）；CI 漏洞扫描失败阻断发布，Release 依赖 verify 任务。
+
+### Compatibility
+
+- 旧 agent 与新 hub 混跑时 shell / tail / get / put 正常；`direct` 任务提示先升级 agent，CLI 自动回退 hub 中转。
+- 旧 `nodes.yaml` 运维密码哈希与旧 `~/.farm/cli.yaml` 指纹继续有效。
+- 升级顺序：hub（`tools/deploy-hub.sh`）→ 控制机 CLI → `farm update --target 1.0.1`。
+
 ## 1.0.0 — 2026-12-14
 
 首个公开发布版本。Windows / Linux / MCP server 统一版本号为 `1.0.0`。

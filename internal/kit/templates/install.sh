@@ -75,9 +75,33 @@ if [ -n "$pkgs" ]; then
 fi
 log "environment ok: $(uname -srm) (prebuilt binary, no Go required)"
 
-for f in node.txt token.txt farm.toml farm-linux-amd64; do
+for f in node.txt token.txt farm.toml farm-linux-amd64 SHA256SUMS; do
   [ -f "$PKG/$f" ] || die "install package is incomplete, missing $f"
 done
+verify_sha256() {
+  vname="$1"
+  vsum=""
+  while IFS= read -r vline; do
+    vgot="${vline%%  *}"
+    vfile="${vline#*  }"
+    vfile="${vfile#\*}"
+    if [ "$vfile" = "$vname" ]; then vsum="$vgot"; break; fi
+  done < "$PKG/SHA256SUMS"
+  [ -n "$vsum" ] || die "SHA256SUMS has no entry for $vname"
+  if command -v sha256sum >/dev/null 2>&1; then
+    vreal="$(sha256sum "$PKG/$vname" | cut -d' ' -f1)"
+  elif command -v shasum >/dev/null 2>&1; then
+    vreal="$(shasum -a 256 "$PKG/$vname" | cut -d' ' -f1)"
+  else
+    die "sha256sum / shasum not found, cannot verify $vname"
+  fi
+  [ "$vreal" = "$vsum" ] || die "SHA256 mismatch for $vname (expected $vsum, got $vreal)"
+  log "sha256   $vname ok"
+}
+verify_sha256 farm-linux-amd64
+if [ -f "$PKG/easytier/easytier-core" ]; then
+  verify_sha256 easytier/easytier-core
+fi
 NODE="$(tr -d '[:space:]' <"$PKG/node.txt")"
 TOKEN="$(tr -d '[:space:]' <"$PKG/token.txt")"
 if [ "$TOKEN" = reuse ]; then

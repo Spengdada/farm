@@ -101,7 +101,7 @@ farm.exe hub --config C:\ProgramData\farm\nodes.yaml --service install
 只想前台试跑，把最后一行换成 `farm.exe hub --config C:\ProgramData\farm\nodes.yaml`。
 云主机还要在云安全组放行 `8710/tcp`；家宽则做 **8710/tcp 端口映射**，或启用组网把 hub 放进网格。
 
-然后在控制机登录（`farm login` 会自动记录自签证书的 SHA-256 指纹，不需要域名或 CA 证书）：
+然后在控制机登录（`farm login` 会先匿名读取自签证书的 SHA-256 指纹并让你核对确认，确认前不会发送管理员令牌；也可用 `--fp` 传入 `hub init` 打印的指纹，不需要域名或 CA 证书）：
 
 ```powershell
 farm login https://<公网IP>:8710 --token <管理员令牌>
