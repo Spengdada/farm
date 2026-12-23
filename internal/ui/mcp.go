@@ -210,7 +210,15 @@ func (s *server) handleMCPGrantDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleMCPWorkspaces(w http.ResponseWriter, r *http.Request) {
-	out, err := s.cli().MCPWorkspaces(r.Context())
+	var (
+		out map[string]any
+		err error
+	)
+	if r.URL.Query().Get("refresh") == "1" {
+		out, err = s.cli().MCPWorkspacesRefresh(r.Context())
+	} else {
+		out, err = s.cli().MCPWorkspaces(r.Context())
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "拿不到工作区列表："+err.Error())
 		return

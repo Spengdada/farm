@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/spengdada/farm/internal/mcpserver"
@@ -307,6 +308,42 @@ func (s *Server) handleMCPDeleteGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCPListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("refresh") == "1" {
+		s.mu.RLock()
+		var online []string
+		for id, a := range s.agents {
+			if a != nil && a.hasWorkspaceCap {
+				online = append(online, id)
+			}
+		}
+		s.mu.RUnlock()
+		var wg sync.WaitGroup
+		for _, nid := range online {
+			wg.Add(1)
+			go func(nodeID string) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				resp, err := s.CallWorkspace(ctx, nodeID, protocol.WorkspaceRequest{
+					RequestID: newLease(),
+					Operation: protocol.WsListWorkspaces,
+					Deadline:  time.Now().Add(5 * time.Second),
+				})
+				if err != nil || !resp.OK {
+					return
+				}
+				var parsed struct {
+					Workspaces []protocol.WorkspaceSummary `json:"workspaces"`
+				}
+				if json.Unmarshal(resp.Data, &parsed) == nil {
+					s.wsMu.Lock()
+					s.wsCache[nodeID] = parsed.Workspaces
+					s.wsMu.Unlock()
+				}
+			}(nid)
+		}
+		wg.Wait()
+	}
 	s.wsMu.Lock()
 	cp := make(map[string][]protocol.WorkspaceSummary, len(s.wsCache))
 	for k, v := range s.wsCache {

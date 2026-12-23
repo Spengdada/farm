@@ -4,6 +4,8 @@ package svcctl
 
 import (
 	"fmt"
+	"os/exec"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -142,11 +144,32 @@ func Stop(name string) error {
 }
 
 // Restart 先停再起。
+// Restart 重启服务。
+// 用脱离进程组的 cmd 辅助执行「先停再启」，避免面板服务重启自己时停在 Stop 而无法拉起。
 func Restart(name string) error {
-	if err := Stop(name); err != nil {
-		return err
+	// 先校验当前用户确实有权操作该服务，避免静默失败。
+	s, err := openService(name, windows.SERVICE_STOP|windows.SERVICE_START|windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return fmt.Errorf("服务 %s 不可用: %w", name, err)
 	}
-	return Start(name)
+	s.Close()
+
+	const (
+		detachedProcess       = 0x00000008
+		createNewProcessGroup = 0x00000200
+		createNoWindow        = 0x08000000
+	)
+	cmdLine := fmt.Sprintf(`ping -n 2 127.0.0.1 >nul & net stop "%s" >nul 2>&1 & net start "%s" >nul 2>&1`, name, name)
+	cmd := exec.Command("cmd.exe", "/c", cmdLine)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: detachedProcess | createNewProcessGroup | createNoWindow,
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动重启助手失败: %w", err)
+	}
+	_ = cmd.Process.Release()
+	return nil
 }
 
 // SetAuto 把服务启动类型改成自动（开机自启）或手动。

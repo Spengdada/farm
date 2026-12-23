@@ -66,6 +66,13 @@ func (c *Client) MCPWorkspaces(ctx context.Context) (map[string]any, error) {
 	return out, err
 }
 
+// MCPWorkspacesRefresh 主动向在线 Agent 拉取最新工作区列表并刷新 Hub 缓存。
+func (c *Client) MCPWorkspacesRefresh(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.do(ctx, http.MethodGet, "/v1/mcp/workspaces?refresh=1", nil, &out)
+	return out, err
+}
+
 // MCPAudit 查询 MCP 调用审计日志。
 func (c *Client) MCPAudit(ctx context.Context, clientID, nodeID string, limit int) (map[string]any, error) {
 	q := url.Values{}

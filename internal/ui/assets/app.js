@@ -3269,6 +3269,17 @@ function bindMCP() {
   });
   const refreshBtn = document.getElementById('mcp-refresh');
   if (refreshBtn) refreshBtn.addEventListener('click', () => loadMCP());
+  const wsSyncBtn = document.getElementById('mcp-ws-sync');
+  if (wsSyncBtn) wsSyncBtn.addEventListener('click', async () => {
+    wsSyncBtn.disabled = true;
+    try {
+      const res = await api('GET', '/api/mcp/workspaces?refresh=1');
+      mcpState.workspaces = res?.workspaces || {};
+      renderMCPWorkspaces();
+      toast('已触发同步并刷新工作区列表');
+    } catch (e) { toast('同步失败：' + e.message); }
+    finally { wsSyncBtn.disabled = false; }
+  });
   const copyBtn = document.getElementById('mcp-copy-url');
   if (copyBtn) copyBtn.addEventListener('click', () => {
     const ep = document.getElementById('mcp-endpoint')?.textContent || '';
