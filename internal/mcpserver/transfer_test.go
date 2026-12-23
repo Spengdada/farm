@@ -200,3 +200,241 @@ func TestPreviewCapNotConsumedWhenConcurrencyFull(t *testing.T) {
 		t.Fatalf("expected preview used_count=1 after success, got %d", capEntry.UsedCount)
 	}
 }
+
+func TestDownloadMaxUsesAndMaxBytesAtomicReservation(t *testing.T) {
+	gw, ts, fb := newTestGateway(t)
+	fb.files["big.txt"] = "0123456789abcdef" // 16 bytes
+
+	// 1. max_uses 独立生效（设为 2，前两次 200，第三次 403）
+	tokUses := "dl-uses-tok"
+	err := gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tokUses),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "jiangning",
+		WorkspaceID:  "totry_front",
+		Operation:    "download",
+		RelativePath: "big.txt",
+		MaxSize:      1024,
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      2,
+		MaxBytes:     1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		r, err := http.Get(ts.URL + "/dl/" + tokUses)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("download %d expected 200, got %d", i+1, r.StatusCode)
+		}
+	}
+	r3, err := http.Get(ts.URL + "/dl/" + tokUses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusForbidden {
+		t.Fatalf("download 3 expected 403 after max_uses=2 exhausted, got %d", r3.StatusCode)
+	}
+
+	// 2. 并发 ReserveMCPFileCapBytes 不能突破 max_bytes
+	tokBytes := "dl-bytes-tok"
+	err = gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tokBytes),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "jiangning",
+		WorkspaceID:  "totry_front",
+		Operation:    "download",
+		RelativePath: "big.txt",
+		MaxSize:      1024,
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      10,
+		MaxBytes:     12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tokBytes), "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var okCnt, limitCnt atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if rerr := gw.store.ReserveMCPFileCapBytes(context.Background(), c.ID, 8); rerr == nil {
+				okCnt.Add(1)
+			} else {
+				limitCnt.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCnt.Load() != 1 || limitCnt.Load() != 1 {
+		t.Fatalf("expected exactly 1 reserve success and 1 rejection, got ok=%d limit=%d", okCnt.Load(), limitCnt.Load())
+	}
+
+	// 3. 释放未使用预占额度后，后续请求可正常使用
+	if err := gw.store.ReleaseMCPFileCapBytes(context.Background(), c.ID, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.store.ReserveMCPFileCapBytes(context.Background(), c.ID, 12); err != nil {
+		t.Fatalf("expected reserve 12 to succeed after release, got: %v", err)
+	}
+}
+
+func TestDownloadHeadDoesNotReadFileAndQuotaBlocksBeforeRead(t *testing.T) {
+	gw, ts, fb := newTestGateway(t)
+	// 文件不存在时如果触发了读取，会返回 502；HEAD 不读文件，应直接 200 且 0 消耗
+	delete(fb.files, "ghost.bin")
+	tok := "dl-head-tok"
+	err := gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tok),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "lte1",
+		WorkspaceID:  "totry_front",
+		Operation:    "download",
+		RelativePath: "ghost.bin",
+		MaxSize:      1024,
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      2,
+		MaxBytes:     1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodHead, ts.URL+"/dl/"+tok, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD should return 200 without reading file, got %d", resp.StatusCode)
+	}
+	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.UsedCount != 0 || c.UsedBytes != 0 {
+		t.Fatalf("HEAD must not consume use or bytes, got used_count=%d used_bytes=%d", c.UsedCount, c.UsedBytes)
+	}
+
+	// 4G 额度不足时，Range GET 必须直接返回 429 而不是读取文件（ghost.bin 不存在，若读取则会返回 502）
+	rr, _ := http.NewRequest(http.MethodGet, ts.URL+"/dl/"+tok, nil)
+	rr.Header.Set("Range", "bytes=0-99") // 100 > MeteredDailyBytes(12)
+	rresp, err := http.DefaultClient.Do(rr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rresp.Body.Close()
+	if rresp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 before reading file when quota insufficient, got %d", rresp.StatusCode)
+	}
+	// 且使用次数应已退回，仍为 0
+	c, err = gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.UsedCount != 0 {
+		t.Fatalf("expected used_count released to 0 after quota rejection, got %d", c.UsedCount)
+	}
+}
+
+func TestUploadPreflightFailuresDoNotConsumeCap(t *testing.T) {
+	gw, ts, _ := newTestGateway(t)
+
+	// 1. 超过大小限制（max_size=10），上传 20 字节 → 413，授权仍有效
+	tokSize := "ul-size-tok"
+	err := gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tokSize),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "jiangning",
+		WorkspaceID:  "totry_front",
+		Operation:    "upload",
+		RelativePath: "small.txt",
+		MaxSize:      10,
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc := doUploadReq(t, ts.URL, tokSize, "01234567890123456789"); sc != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized upload, got %d", sc)
+	}
+	if sc := doUploadReq(t, ts.URL, tokSize, "short"); sc != http.StatusOK {
+		t.Fatalf("expected upload cap still valid after 413, got %d", sc)
+	}
+
+	// 2. 4G 额度不足（MeteredDailyBytes=12），上传 20 字节 → 429，授权仍有效
+	tokQuota := "ul-quota-tok"
+	err = gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tokQuota),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "lte1",
+		WorkspaceID:  "totry_front",
+		Operation:    "upload",
+		RelativePath: "lte.txt",
+		MaxSize:      1024,
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc := doUploadReq(t, ts.URL, tokQuota, "01234567890123456789"); sc != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for upload exceeding metered quota, got %d", sc)
+	}
+	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tokQuota), "upload")
+	if err != nil || c.UsedCount != 0 {
+		t.Fatalf("expected upload cap still valid (used_count=0) after 429, err=%v cap=%+v", err, c)
+	}
+	if sc := doUploadReq(t, ts.URL, tokQuota, "ok"); sc != http.StatusOK {
+		t.Fatalf("expected retry within quota to succeed, got %d", sc)
+	}
+}
+
+func TestTransferTimeoutScaling(t *testing.T) {
+	if got := transferTimeout(1024); got != minTransferTimeout+time.Second {
+		t.Fatalf("unexpected small transfer timeout: %v", got)
+	}
+	if got := transferTimeout(50 << 20); got <= 120*time.Second {
+		t.Fatalf("expected 50 MiB transfer timeout > 120s, got %v", got)
+	}
+	if got := transferTimeout(1 << 30); got != maxTransferTimeout {
+		t.Fatalf("expected huge transfer timeout clamped to %v, got %v", maxTransferTimeout, got)
+	}
+}
+
+func TestCleanupExpiredOAuthRates(t *testing.T) {
+	gw, _, _ := newTestGateway(t)
+	now := time.Now()
+	gw.mu.Lock()
+	gw.oauthRates["old-ip"] = &oauthWindow{start: now.Add(-3 * time.Minute), count: 5}
+	gw.oauthRates["active-ip"] = &oauthWindow{start: now.Add(-10 * time.Second), count: 2}
+	gw.cleanupExpiredOAuthRates(now)
+	_, hasOld := gw.oauthRates["old-ip"]
+	_, hasActive := gw.oauthRates["active-ip"]
+	gw.mu.Unlock()
+	if hasOld {
+		t.Fatal("expected expired oauthRate entry to be cleaned up")
+	}
+	if !hasActive {
+		t.Fatal("expected active oauthRate entry to remain")
+	}
+}

@@ -61,16 +61,29 @@ func (g *Gateway) createFileLinkTool(
 	if v, ok := args["max_size"].(float64); ok && int64(v) > 0 && int64(v) < maxSize {
 		maxSize = int64(v)
 	}
-	// download 使用短时会话（允许同会话多次 Range 请求），max_uses 记录会话字节预算；
-	// upload 仍保持单次原子授权。
+	// download 严格区分使用次数（max_uses，默认 3，上限 10）与累计字节额度（max_bytes）。
+	// upload 保持单次原子授权；preview 允许有限次数隔离预览。
 	maxUses := 1
-	if op == "preview" {
-		maxUses = 10
-	} else if op == "download" {
-		maxUses = int(maxSize * 4) // 会话总字节额度默认 4x max_size
-		if maxUses <= 0 {
-			maxUses = int(g.opt.MaxUploadBytes)
+	var maxBytes int64
+	switch op {
+	case "download":
+		maxUses = 3
+		if v, ok := args["max_uses"].(float64); ok && int(v) > 0 {
+			maxUses = int(v)
+			if maxUses > 10 {
+				maxUses = 10
+			}
 		}
+		maxBytes = maxSize * 4 // 会话总字节额度默认 4x max_size
+		if maxBytes <= 0 {
+			maxBytes = g.opt.MaxUploadBytes
+		}
+	case "upload":
+		maxUses = 1
+		maxBytes = maxSize
+	case "preview":
+		maxUses = 10
+		maxBytes = 0
 	}
 
 	rawTok := newRandomToken(24)
@@ -86,6 +99,7 @@ func (g *Gateway) createFileLinkTool(
 		MaxSize:      maxSize,
 		ExpiresAt:    exp,
 		MaxUses:      maxUses,
+		MaxBytes:     maxBytes,
 	}
 	if err := g.store.SaveMCPFileCap(r.Context(), capEntry); err != nil {
 		audit("create_"+op+"_link", "error", "store_error")
@@ -169,18 +183,83 @@ func (g *Gateway) recordLegBytes(ctx context.Context, nodeID, leg string, n int6
 	_ = g.store.AddTransferBytes(ctx, nodeID, now.Format("2006-01")+":"+leg, n)
 }
 
+const (
+	minTransferTimeout = 30 * time.Second
+	maxTransferTimeout = 5 * time.Minute
+	assumedBytesPerSec = 512 << 10 // 按 0.5 MiB/s 保守估算大文件传输耗时
+)
+
+// transferTimeout 根据预计传输大小动态计算超时，避免大文件被固定 30s 提前中断。
+func transferTimeout(sizeBytes int64) time.Duration {
+	if sizeBytes <= 0 {
+		return minTransferTimeout
+	}
+	est := time.Duration(sizeBytes/assumedBytesPerSec+1) * time.Second
+	d := minTransferTimeout + est
+	if d > maxTransferTimeout {
+		return maxTransferTimeout
+	}
+	return d
+}
+
+// parseBoundedRangeLen 仅在 Range 头明确给出了有界长度时返回字节数（用于读取前预占额度）。
+func parseBoundedRangeLen(rangeHdr string) (int64, bool) {
+	if rangeHdr == "" || !strings.HasPrefix(rangeHdr, "bytes=") {
+		return 0, false
+	}
+	spec := strings.TrimPrefix(rangeHdr, "bytes=")
+	if idx := strings.IndexByte(spec, ','); idx >= 0 {
+		spec = spec[:idx]
+	}
+	parts := strings.SplitN(strings.TrimSpace(spec), "-", 2)
+	if len(parts) != 2 {
+		return 0, false
+	}
+	if parts[0] == "" {
+		suffix, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, false
+		}
+		return suffix, true
+	}
+	start, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || start < 0 || parts[1] == "" {
+		return 0, false
+	}
+	end, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || end < start {
+		return 0, false
+	}
+	return end - start + 1, true
+}
+
 // handleDownload 处理 GET/HEAD /dl/{token}。
-// 支持短时会话多段 Range 请求，并严格区分 Worker→Hub 与 Hub→Client 两段实际流量口径。
+// HEAD 不读取文件内容、不消耗次数与流量；GET 先原子预占次数与额度，再拉取文件并按实际发送量结算。
 func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 	tok := r.PathValue("token")
 	if tok == "" {
 		http.Error(w, "missing token", http.StatusBadRequest)
 		return
 	}
-	// 会话型校验：同一授权允许多个 Range 请求与 HEAD 探测。
-	capEntry, err := g.store.GetMCPFileCap(r.Context(), storage.HashMCPToken(tok), "download")
+	tokenHash := storage.HashMCPToken(tok)
+	// 先校验授权有效性（不扣减次数）。
+	capEntry, err := g.store.GetMCPFileCap(r.Context(), tokenHash, "download")
 	if err != nil {
-		http.Error(w, "下载会话无效或已过期", http.StatusForbidden)
+		http.Error(w, "下载会话无效、已过期或已达使用次数上限", http.StatusForbidden)
+		return
+	}
+
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, path.Base(capEntry.RelativePath)))
+	w.Header().Set("Cache-Control", "no-store")
+	if capEntry.FileHash != "" {
+		w.Header().Set("ETag", `"`+capEntry.FileHash+`"`)
+		w.Header().Set("X-Farm-Sha256", capEntry.FileHash)
+	}
+
+	// HEAD 请求只返回元数据，不得触发完整文件读取，也不消耗使用次数和 4G 流量额度。
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
@@ -190,12 +269,75 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rel()
 
-	resp, err := g.backend.WorkspaceCall(r.Context(), capEntry.NodeID, protocol.WorkspaceRequest{
+	metered := g.backend.IsMeteredNode(capEntry.NodeID)
+	if metered {
+		if ok, reason := g.checkMeteredQuota(r.Context(), capEntry.NodeID, 1); !ok {
+			http.Error(w, reason, http.StatusTooManyRequests)
+			return
+		}
+	}
+
+	// 原子预占一次下载使用次数，防止并发请求突破 max_uses。
+	capEntry, err = g.store.UseMCPFileCap(r.Context(), tokenHash, "download")
+	if err != nil {
+		http.Error(w, "下载会话无效、已过期或已达使用次数上限", http.StatusForbidden)
+		return
+	}
+	useCommitted := false
+	defer func() {
+		if !useCommitted {
+			_ = g.store.ReleaseMCPFileCapUse(context.Background(), capEntry.ID)
+		}
+	}()
+
+	// 若 Range 头给出明确字节长度，在读取文件前即原子预占下载会话字节额度与 4G 流量额度。
+	rangeHdr := r.Header.Get("Range")
+	var capReserved, quotaReserved int64
+	var dayKey, monthKey string
+	if boundedLen, isBounded := parseBoundedRangeLen(rangeHdr); isBounded {
+		if err := g.store.ReserveMCPFileCapBytes(r.Context(), capEntry.ID, boundedLen); err != nil {
+			if errors.Is(err, storage.ErrCapLimit) {
+				http.Error(w, "下载会话字节额度不足", http.StatusTooManyRequests)
+				return
+			}
+			http.Error(w, "下载会话无效或已过期", http.StatusForbidden)
+			return
+		}
+		capReserved = boundedLen
+		if metered {
+			dayKey, monthKey, err = g.tryReserveTransfer(r.Context(), capEntry.NodeID, boundedLen)
+			if err != nil {
+				_ = g.store.ReleaseMCPFileCapBytes(context.Background(), capEntry.ID, capReserved)
+				http.Error(w, "4G 计费节点流量配额不足", http.StatusTooManyRequests)
+				return
+			}
+			quotaReserved = boundedLen
+		}
+	}
+	capSettled := false
+	quotaSettled := false
+	defer func() {
+		if !capSettled && capReserved > 0 {
+			_ = g.store.ReleaseMCPFileCapBytes(context.Background(), capEntry.ID, capReserved)
+		}
+		if !quotaSettled && quotaReserved > 0 {
+			_ = g.store.AdjustTransferBytes(context.Background(), capEntry.NodeID, dayKey, monthKey, -quotaReserved)
+		}
+	}()
+
+	timeoutHint := capEntry.MaxSize
+	if capReserved > 0 {
+		timeoutHint = capReserved
+	}
+	wsCtx, wsCancel := context.WithTimeout(r.Context(), transferTimeout(timeoutHint))
+	defer wsCancel()
+
+	resp, err := g.backend.WorkspaceCall(wsCtx, capEntry.NodeID, protocol.WorkspaceRequest{
 		RequestID:    newRandomToken(8),
 		Operation:    protocol.WsReadFile,
 		WorkspaceID:  capEntry.WorkspaceID,
 		RelativePath: capEntry.RelativePath,
-		Deadline:     time.Now().Add(30 * time.Second),
+		Deadline:     time.Now().Add(transferTimeout(timeoutHint)),
 	})
 	if err != nil || !resp.OK {
 		http.Error(w, "读取目标文件失败", http.StatusBadGateway)
@@ -223,51 +365,49 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("ETag", etag)
 	w.Header().Set("X-Farm-Sha256", shaHex)
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, path.Base(capEntry.RelativePath)))
-	w.Header().Set("Cache-Control", "no-store")
 
-	metered := g.backend.IsMeteredNode(capEntry.NodeID)
-	// 如实记录 Worker→Hub 实际传输字节（即使客户端发的是 Range 或 HEAD，
-	// 只要 Worker 经 WorkspaceCall 把文件送到了 Hub，就必须记入 w2h 口径）。
+	// 如实记录 Worker→Hub 方向流量指标（单独带 :w2h 后缀，不与主额度重复累加）。
 	if metered {
 		g.recordLegBytes(context.Background(), capEntry.NodeID, "w2h", w2hBytes)
 	}
 
-	// HEAD 请求不消耗客户端下载字节额度。
-	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(http.StatusOK)
-		return
+	// 计算本次实际需要发送的字节数，并在发送响应前补足/修正原子预占。
+	expectedBytes := estimateRangeBytes(rangeHdr, w2hBytes)
+	if capReserved == 0 {
+		if err := g.store.ReserveMCPFileCapBytes(r.Context(), capEntry.ID, expectedBytes); err != nil {
+			if errors.Is(err, storage.ErrCapLimit) {
+				http.Error(w, "下载会话字节额度不足", http.StatusTooManyRequests)
+				return
+			}
+			http.Error(w, "下载会话无效或已过期", http.StatusForbidden)
+			return
+		}
+		capReserved = expectedBytes
 	}
-
-	// 计算本次预计发送字节（Range 精准估算），并发原子预占 4G 配额。
-	expectedBytes := estimateRangeBytes(r.Header.Get("Range"), w2hBytes)
-	var dayKey, monthKey string
-	if metered {
+	if metered && quotaReserved == 0 {
 		dayKey, monthKey, err = g.tryReserveTransfer(r.Context(), capEntry.NodeID, expectedBytes)
 		if err != nil {
 			http.Error(w, "4G 计费节点流量配额不足", http.StatusTooManyRequests)
 			return
 		}
+		quotaReserved = expectedBytes
 	}
 
 	cw := &countingResponseWriter{ResponseWriter: w}
 	http.ServeContent(cw, r, path.Base(capEntry.RelativePath), time.Now(), bytes.NewReader(data))
 
-	// 按实际写出字节修正 4G 流量统计与 Hub→Client 口径。
+	// 响应已写出，提交使用次数并按实际发送字节结算预占额度（多退少补）。
+	useCommitted = true
 	if metered {
 		g.recordLegBytes(context.Background(), capEntry.NodeID, "h2c", cw.written)
-		delta := cw.written - expectedBytes
-		if delta != 0 {
+		if delta := cw.written - quotaReserved; delta != 0 {
 			_ = g.store.AdjustTransferBytes(context.Background(), capEntry.NodeID, dayKey, monthKey, delta)
 		}
+		quotaSettled = true
 	}
-	if cw.written > 0 {
-		if berr := g.store.AddMCPFileCapBytes(context.Background(), capEntry.ID, cw.written, int64(capEntry.MaxUses)); errors.Is(berr, storage.ErrCapLimit) {
-			_ = g.store.RevokeMCPFileCap(context.Background(), capEntry.ID)
-		}
-	}
+	_ = g.store.CommitMCPFileCapBytes(context.Background(), capEntry.ID, capReserved, cw.written)
+	capSettled = true
+
 	g.store.AddMCPAudit(context.Background(), storage.MCPAuditLog{
 		UserID:      capEntry.UserID,
 		ClientID:    capEntry.ClientID,
@@ -332,21 +472,33 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "上传链接无效、已过期或已使用", http.StatusForbidden)
 		return
 	}
+	limit := capEntry.MaxSize
+	if limit <= 0 || limit > g.opt.MaxUploadBytes {
+		limit = g.opt.MaxUploadBytes
+	}
+	// 根据 Content-Length 提前拒绝超大请求，不占用并发名额、不消耗授权。
+	if r.ContentLength > limit {
+		http.Error(w, fmt.Sprintf("文件超过上传上限 %d 字节", limit), http.StatusRequestEntityTooLarge)
+		return
+	}
 	rel, ok := g.acquireTransferForNode(w, capEntry.NodeID)
 	if !ok {
 		return
 	}
 	defer rel()
-	// 获取并发名额后再原子消费一次性授权；若消费失败，defer rel() 自动释放名额。
+	// 获取并发名额后原子预占一次性授权，防止并发重复使用；
+	// 仅在真正写入成功后提交，预检或写入失败时释放预占以允许重试。
 	capEntry, err = g.store.UseMCPFileCap(r.Context(), tokenHash, "upload")
 	if err != nil {
 		http.Error(w, "上传链接无效、已过期或已使用", http.StatusForbidden)
 		return
 	}
-	limit := capEntry.MaxSize
-	if limit <= 0 || limit > g.opt.MaxUploadBytes {
-		limit = g.opt.MaxUploadBytes
-	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = g.store.ReleaseMCPFileCapUse(context.Background(), capEntry.ID)
+		}
+	}()
 	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		http.Error(w, "读取上传内容失败", http.StatusBadRequest)
@@ -356,22 +508,34 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("文件超过上传上限 %d 字节", limit), http.StatusRequestEntityTooLarge)
 		return
 	}
-	if g.backend.IsMeteredNode(capEntry.NodeID) {
-		if _, _, err := g.tryReserveTransfer(r.Context(), capEntry.NodeID, int64(len(data))); err != nil {
+	metered := g.backend.IsMeteredNode(capEntry.NodeID)
+	var dayKey, monthKey string
+	quotaReserved := false
+	if metered {
+		dayKey, monthKey, err = g.tryReserveTransfer(r.Context(), capEntry.NodeID, int64(len(data)))
+		if err != nil {
 			http.Error(w, "4G 计费节点流量配额不足", http.StatusTooManyRequests)
 			return
 		}
-		g.recordLegBytes(context.Background(), capEntry.NodeID, "h2w", int64(len(data)))
+		quotaReserved = true
 	}
+	defer func() {
+		if !committed && quotaReserved {
+			_ = g.store.AdjustTransferBytes(context.Background(), capEntry.NodeID, dayKey, monthKey, -int64(len(data)))
+		}
+	}()
 
+	ulTimeout := transferTimeout(int64(len(data)))
+	wsCtx, wsCancel := context.WithTimeout(r.Context(), ulTimeout)
+	defer wsCancel()
 	argsBytes, _ := json.Marshal(map[string]any{"content": string(data)})
-	resp, err := g.backend.WorkspaceCall(r.Context(), capEntry.NodeID, protocol.WorkspaceRequest{
+	resp, err := g.backend.WorkspaceCall(wsCtx, capEntry.NodeID, protocol.WorkspaceRequest{
 		RequestID:    newRandomToken(8),
 		Operation:    protocol.WsWriteFile,
 		WorkspaceID:  capEntry.WorkspaceID,
 		RelativePath: capEntry.RelativePath,
 		Args:         argsBytes,
-		Deadline:     time.Now().Add(30 * time.Second),
+		Deadline:     time.Now().Add(ulTimeout),
 	})
 	if err != nil || !resp.OK {
 		msg := "写入目标工作区失败"
@@ -390,6 +554,10 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 		})
 		http.Error(w, msg, http.StatusBadRequest)
 		return
+	}
+	committed = true
+	if metered {
+		g.recordLegBytes(context.Background(), capEntry.NodeID, "h2w", int64(len(data)))
 	}
 	sum := sha256.Sum256(data)
 	g.store.AddMCPAudit(context.Background(), storage.MCPAuditLog{
@@ -435,12 +603,15 @@ func (g *Gateway) handlePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := g.backend.WorkspaceCall(r.Context(), capEntry.NodeID, protocol.WorkspaceRequest{
+	pvTimeout := transferTimeout(capEntry.MaxSize)
+	wsCtx, wsCancel := context.WithTimeout(r.Context(), pvTimeout)
+	defer wsCancel()
+	resp, err := g.backend.WorkspaceCall(wsCtx, capEntry.NodeID, protocol.WorkspaceRequest{
 		RequestID:    newRandomToken(8),
 		Operation:    protocol.WsReadFile,
 		WorkspaceID:  capEntry.WorkspaceID,
 		RelativePath: capEntry.RelativePath,
-		Deadline:     time.Now().Add(30 * time.Second),
+		Deadline:     time.Now().Add(pvTimeout),
 	})
 	if err != nil || !resp.OK {
 		http.Error(w, "读取预览文件失败", http.StatusBadGateway)
