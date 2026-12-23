@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spengdada/farm/internal/protocol"
@@ -76,6 +77,8 @@ type Options struct {
 	SessionTTL           time.Duration
 	MaxUploadBytes       int64
 	MaxTransferConc      int
+	MaxMeteredConc       int
+	MaxGlobalConc        int
 	MeteredDailyBytes    int64
 	MeteredMonthlyBytes  int64
 	ShowWorkspacePath    bool
@@ -128,6 +131,12 @@ func (o *Options) withDefaults() Options {
 	if cp.MaxTransferConc <= 0 {
 		cp.MaxTransferConc = 4
 	}
+	if cp.MaxMeteredConc <= 0 {
+		cp.MaxMeteredConc = 2
+	}
+	if cp.MaxGlobalConc <= 0 {
+		cp.MaxGlobalConc = 32
+	}
 	if cp.MeteredDailyBytes <= 0 {
 		cp.MeteredDailyBytes = 200 << 20 // 200 MiB
 	}
@@ -158,9 +167,12 @@ type Gateway struct {
 	sessions    map[string]mcpSession
 	rates       map[string]*clientRate
 	oauthRates  map[string]*oauthWindow
+	globalSem   chan struct{}
 	transferSem chan struct{}
+	meteredSem  chan struct{}
 	asyncTasks  map[string]*asyncTask
 	buildSem    chan struct{}
+	draining    atomic.Bool
 	httpSrv     *http.Server
 }
 
@@ -210,7 +222,9 @@ func New(opt Options, store *storage.Store, backend Backend, log *slog.Logger) *
 		sessions:    make(map[string]mcpSession),
 		rates:       make(map[string]*clientRate),
 		oauthRates:  make(map[string]*oauthWindow),
+		globalSem:   make(chan struct{}, o.MaxGlobalConc),
 		transferSem: make(chan struct{}, o.MaxTransferConc),
+		meteredSem:  make(chan struct{}, o.MaxMeteredConc),
 		asyncTasks:  make(map[string]*asyncTask),
 		buildSem:    make(chan struct{}, 2),
 	}
@@ -247,6 +261,14 @@ func (g *Gateway) cleanupExpiredSessions(now time.Time) {
 	for id, s := range g.sessions {
 		if now.After(s.ExpiresAt) {
 			delete(g.sessions, id)
+		}
+	}
+}
+
+func (g *Gateway) cleanupOldAsyncTasks(now time.Time, maxAge time.Duration) {
+	for id, t := range g.asyncTasks {
+		if t.Status != "running" && now.Sub(t.UpdatedAt) > maxAge {
+			delete(g.asyncTasks, id)
 		}
 	}
 }
@@ -301,17 +323,36 @@ func (g *Gateway) Run(ctx context.Context) error {
 	}
 	g.log.Info("MCP Gateway 已启动", "listen", g.opt.Listen, "public_url", g.opt.PublicURL)
 
+	// 后台定时清理过期 Session 和已完成超过 30 分钟的异步检查任务，防止内存无界增长。
+	go func() {
+		tk := time.NewTicker(5 * time.Minute)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-tk.C:
+				g.mu.Lock()
+				g.cleanupExpiredSessions(now)
+				g.cleanupOldAsyncTasks(now, 30*time.Minute)
+				g.mu.Unlock()
+			}
+		}
+	}()
+
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- g.httpSrv.Serve(ln)
 	}()
 	select {
 	case <-ctx.Done():
+		g.draining.Store(true)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = g.httpSrv.Shutdown(shutdownCtx)
 		return nil
 	case err := <-errCh:
+		g.draining.Store(true)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -445,6 +486,14 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
+	select {
+	case g.globalSem <- struct{}{}:
+		defer func() { <-g.globalSem }()
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "gateway_busy"})
+		return
+	}
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "读取请求体失败"}})
@@ -492,24 +541,26 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 有状态 Session 校验：若携带了 Mcp-Session-Id，必须存在、未过期且绑定当前 client+user。
-	if sessionID != "" {
-		now := time.Now()
-		g.mu.Lock()
-		sess, ok := g.sessions[sessionID]
-		if !ok || now.After(sess.ExpiresAt) || sess.ClientID != auth.ClientID || sess.UserID != auth.UserID {
-			if ok && now.After(sess.ExpiresAt) {
-				delete(g.sessions, sessionID)
-			}
-			g.mu.Unlock()
-			writeJSON(w, http.StatusNotFound, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32001, Message: "Session 无效、已过期或不属于当前客户端"}})
-			return
-		}
-		sess.ExpiresAt = now.Add(g.opt.SessionTTL)
-		g.sessions[sessionID] = sess
-		g.mu.Unlock()
-		w.Header().Set("Mcp-Session-Id", sessionID)
+	// 有状态 Session 强校验：initialize 之后的受保护请求必须携带有效且属于当前 client+user 的 Mcp-Session-Id。
+	if sessionID == "" {
+		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32001, Message: "缺少 Mcp-Session-Id，请先调用 initialize"}})
+		return
 	}
+	now := time.Now()
+	g.mu.Lock()
+	sess, ok := g.sessions[sessionID]
+	if !ok || now.After(sess.ExpiresAt) || sess.ClientID != auth.ClientID || sess.UserID != auth.UserID {
+		if ok && now.After(sess.ExpiresAt) {
+			delete(g.sessions, sessionID)
+		}
+		g.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32001, Message: "Session 无效、已过期或不属于当前客户端"}})
+		return
+	}
+	sess.ExpiresAt = now.Add(g.opt.SessionTTL)
+	g.sessions[sessionID] = sess
+	g.mu.Unlock()
+	w.Header().Set("Mcp-Session-Id", sessionID)
 
 	switch req.Method {
 	case "ping":

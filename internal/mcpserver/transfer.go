@@ -137,25 +137,41 @@ func (g *Gateway) tryReserveTransfer(ctx context.Context, nodeID string, n int64
 	return dayKey, monthKey, err
 }
 
-func (g *Gateway) acquireTransfer(w http.ResponseWriter) (func(), bool) {
+func (g *Gateway) acquireTransferForNode(w http.ResponseWriter, nodeID string) (func(), bool) {
 	select {
 	case g.transferSem <- struct{}{}:
-		return func() { <-g.transferSem }, true
 	default:
 		http.Error(w, "并发文件传输已达上限，请稍后重试", http.StatusTooManyRequests)
 		return nil, false
 	}
+	if nodeID != "" && g.backend.IsMeteredNode(nodeID) {
+		select {
+		case g.meteredSem <- struct{}{}:
+			return func() {
+				<-g.meteredSem
+				<-g.transferSem
+			}, true
+		default:
+			<-g.transferSem
+			http.Error(w, "4G 计费节点并发传输已达上限，请稍后重试", http.StatusTooManyRequests)
+			return nil, false
+		}
+	}
+	return func() { <-g.transferSem }, true
+}
+
+func (g *Gateway) recordLegBytes(ctx context.Context, nodeID, leg string, n int64) {
+	if n <= 0 {
+		return
+	}
+	now := time.Now().UTC()
+	_ = g.store.AddTransferBytes(ctx, nodeID, now.Format("2006-01-02")+":"+leg, n)
+	_ = g.store.AddTransferBytes(ctx, nodeID, now.Format("2006-01")+":"+leg, n)
 }
 
 // handleDownload 处理 GET/HEAD /dl/{token}。
-// 支持短时会话多段 Range 请求、HEAD 不消耗流量额度、按实际发送字节原子计费。
+// 支持短时会话多段 Range 请求，并严格区分 Worker→Hub 与 Hub→Client 两段实际流量口径。
 func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
-	rel, ok := g.acquireTransfer(w)
-	if !ok {
-		return
-	}
-	defer rel()
-
 	tok := r.PathValue("token")
 	if tok == "" {
 		http.Error(w, "missing token", http.StatusBadRequest)
@@ -167,6 +183,12 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "下载会话无效或已过期", http.StatusForbidden)
 		return
 	}
+
+	rel, ok := g.acquireTransferForNode(w, capEntry.NodeID)
+	if !ok {
+		return
+	}
+	defer rel()
 
 	resp, err := g.backend.WorkspaceCall(r.Context(), capEntry.NodeID, protocol.WorkspaceRequest{
 		RequestID:    newRandomToken(8),
@@ -188,6 +210,7 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := []byte(payload.Content)
+	w2hBytes := int64(len(data))
 	sum := sha256.Sum256(data)
 	shaHex := hex.EncodeToString(sum[:])
 	etag := `"` + shaHex + `"`
@@ -204,7 +227,14 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, path.Base(capEntry.RelativePath)))
 	w.Header().Set("Cache-Control", "no-store")
 
-	// HEAD 请求不消耗字节额度也不计入 4G 流量。
+	metered := g.backend.IsMeteredNode(capEntry.NodeID)
+	// 如实记录 Worker→Hub 实际传输字节（即使客户端发的是 Range 或 HEAD，
+	// 只要 Worker 经 WorkspaceCall 把文件送到了 Hub，就必须记入 w2h 口径）。
+	if metered {
+		g.recordLegBytes(context.Background(), capEntry.NodeID, "w2h", w2hBytes)
+	}
+
+	// HEAD 请求不消耗客户端下载字节额度。
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
@@ -212,8 +242,7 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 计算本次预计发送字节（Range 精准估算），并发原子预占 4G 配额。
-	expectedBytes := estimateRangeBytes(r.Header.Get("Range"), int64(len(data)))
-	metered := g.backend.IsMeteredNode(capEntry.NodeID)
+	expectedBytes := estimateRangeBytes(r.Header.Get("Range"), w2hBytes)
 	var dayKey, monthKey string
 	if metered {
 		dayKey, monthKey, err = g.tryReserveTransfer(r.Context(), capEntry.NodeID, expectedBytes)
@@ -226,8 +255,9 @@ func (g *Gateway) handleDownload(w http.ResponseWriter, r *http.Request) {
 	cw := &countingResponseWriter{ResponseWriter: w}
 	http.ServeContent(cw, r, path.Base(capEntry.RelativePath), time.Now(), bytes.NewReader(data))
 
-	// 按实际写出字节修正 4G 流量统计与会话预算。
+	// 按实际写出字节修正 4G 流量统计与 Hub→Client 口径。
 	if metered {
+		g.recordLegBytes(context.Background(), capEntry.NodeID, "h2c", cw.written)
 		delta := cw.written - expectedBytes
 		if delta != 0 {
 			_ = g.store.AdjustTransferBytes(context.Background(), capEntry.NodeID, dayKey, monthKey, delta)
@@ -290,12 +320,6 @@ func estimateRangeBytes(rangeHdr string, total int64) int64 {
 
 // handleUpload 处理 PUT/POST /ul/{token}，绑定具体节点/工作区/路径与大小限制。
 func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
-	rel, ok := g.acquireTransfer(w)
-	if !ok {
-		return
-	}
-	defer rel()
-
 	tok := r.PathValue("token")
 	if tok == "" {
 		http.Error(w, "missing token", http.StatusBadRequest)
@@ -306,6 +330,11 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "上传链接无效、已过期或已使用", http.StatusForbidden)
 		return
 	}
+	rel, ok := g.acquireTransferForNode(w, capEntry.NodeID)
+	if !ok {
+		return
+	}
+	defer rel()
 	limit := capEntry.MaxSize
 	if limit <= 0 || limit > g.opt.MaxUploadBytes {
 		limit = g.opt.MaxUploadBytes
@@ -324,6 +353,7 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "4G 计费节点流量配额不足", http.StatusTooManyRequests)
 			return
 		}
+		g.recordLegBytes(context.Background(), capEntry.NodeID, "h2w", int64(len(data)))
 	}
 
 	argsBytes, _ := json.Marshal(map[string]any{"content": string(data)})
@@ -373,12 +403,6 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 // handlePreview 处理 GET /pv/{token}，强制沙箱 CSP 隔离，防止读取 Farm 管理凭证。
 func (g *Gateway) handlePreview(w http.ResponseWriter, r *http.Request) {
-	rel, ok := g.acquireTransfer(w)
-	if !ok {
-		return
-	}
-	defer rel()
-
 	tok := r.PathValue("token")
 	if tok == "" {
 		http.Error(w, "missing token", http.StatusBadRequest)
@@ -389,6 +413,11 @@ func (g *Gateway) handlePreview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "预览链接无效、已过期或超出使用次数", http.StatusForbidden)
 		return
 	}
+	rel, ok := g.acquireTransferForNode(w, capEntry.NodeID)
+	if !ok {
+		return
+	}
+	defer rel()
 
 	resp, err := g.backend.WorkspaceCall(r.Context(), capEntry.NodeID, protocol.WorkspaceRequest{
 		RequestID:    newRandomToken(8),

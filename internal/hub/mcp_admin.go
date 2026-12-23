@@ -115,6 +115,28 @@ func (s *Server) CallWorkspace(ctx context.Context, nodeID string, req protocol.
 	if req.RequestID == "" {
 		req.RequestID = newLease()
 	}
+	// 单节点工作区 RPC 并发上限，防止 MCP 压满 Agent 连接而影响心跳与任务派发。
+	s.wsMu.Lock()
+	if s.wsNodeSem == nil {
+		s.wsNodeSem = make(map[string]chan struct{})
+	}
+	sem, ok := s.wsNodeSem[nodeID]
+	if !ok {
+		sem = make(chan struct{}, 4)
+		s.wsNodeSem[nodeID] = sem
+	}
+	s.wsMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	default:
+		return protocol.WorkspaceResponse{
+			RequestID: req.RequestID,
+			OK:        false,
+			ErrorCode: "node_busy",
+			Error:     fmt.Sprintf("节点 %s 当前工作区并发请求已满，请稍后重试", nodeID),
+		}, nil
+	}
 	ch := make(chan protocol.WorkspaceResponse, 1)
 	s.wsMu.Lock()
 	s.wsPending[req.RequestID] = ch

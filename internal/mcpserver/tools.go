@@ -499,6 +499,10 @@ func stripRoutingArgs(args map[string]any) map[string]any {
 }
 
 func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName string, audit func(op, result, errCode string)) map[string]any {
+	if g.draining.Load() {
+		audit("run_check", "denied", "draining")
+		return textResult("MCP Gateway 正在关闭，不再接收新检查任务", true)
+	}
 	select {
 	case g.buildSem <- struct{}{}:
 	default:

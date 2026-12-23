@@ -65,10 +65,11 @@ type Server struct {
 	liveMu sync.Mutex
 	live   map[string]*agentLiveness
 
-	// wsMu 保护工作区 RPC 挂起表和 Hello 同步的工作区摘要缓存。
+	// wsMu 保护工作区 RPC 挂起表、单节点并发限制和 Hello 同步的工作区摘要缓存。
 	wsMu      sync.Mutex
 	wsPending map[string]chan protocol.WorkspaceResponse
 	wsCache   map[string][]protocol.WorkspaceSummary
+	wsNodeSem map[string]chan struct{}
 }
 
 // New 组装 hub。
@@ -189,8 +190,13 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.dispatchLoop(ctx)
 	if gw := s.newMCPGateway(); gw != nil {
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					s.log.Error("MCP Gateway 发生 panic，不影响 Hub 核心服务", "panic", r)
+				}
+			}()
 			if err := gw.Run(ctx); err != nil {
-				s.log.Error("MCP Gateway 退出", "err", err)
+				s.log.Error("MCP Gateway 退出（不影响 Hub 核心服务）", "err", err)
 			}
 		}()
 	}
