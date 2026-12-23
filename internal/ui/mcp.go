@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -18,11 +19,57 @@ type localWorkspaceFile struct {
 	Workspaces []workspace.Config `yaml:"workspaces"`
 }
 
+func parseWorkDirArg(cmdLine string) string {
+	// Parse --workdir <path> or --workdir=<path> from a service ImagePath.
+	for _, key := range []string{"--workdir=", "--workdir "} {
+		idx := strings.Index(cmdLine, key)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(cmdLine[idx+len(key):])
+		if rest == "" {
+			continue
+		}
+		if rest[0] == '"' {
+			if end := strings.Index(rest[1:], `"`); end >= 0 {
+				return strings.TrimSpace(rest[1 : end+1])
+			}
+			return ""
+		}
+		if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
+			return strings.TrimSpace(rest[:sp])
+		}
+		return rest
+	}
+	return ""
+}
+
+func windowsAgentWorkDir() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	out, err := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\farm-agent`, "/v", "ImagePath").Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, "ImagePath") && strings.Contains(line, "--workdir") {
+			if dir := parseWorkDirArg(line); dir != "" {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
 func localWorkspacesPath(cfgPath string) string {
 	if env := strings.TrimSpace(os.Getenv("FARM_WORK_DIR")); env != "" {
 		return filepath.Join(env, "workspaces.yaml")
 	}
 	if runtime.GOOS == "windows" {
+		if dir := windowsAgentWorkDir(); dir != "" {
+			return filepath.Join(dir, "workspaces.yaml")
+		}
 		if fi, err := os.Stat(`D:\farm-work`); err == nil && fi.IsDir() {
 			return filepath.Join(`D:\farm-work`, "workspaces.yaml")
 		}

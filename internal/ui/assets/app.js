@@ -3595,6 +3595,14 @@ function renderMCPLocalWorkspaces() {
       setChk('mcp-ws-write', ws.write_enabled);
       setChk('mcp-ws-git', ws.git_enabled);
       setChk('mcp-ws-tasks', ws.tasks_enabled);
+      const editor = document.querySelector('.mcp-ws-editor');
+      if (editor?.scrollIntoView) editor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const rootEl = document.getElementById('mcp-ws-root');
+      if (rootEl) {
+        rootEl.focus();
+        rootEl.select?.();
+      }
+      toast(`已载入「${ws.workspace_id}」，修改后点「保存」`);
     });
   });
   listEl.querySelectorAll('[data-mcp-lws-del]').forEach(btn => {
