@@ -205,6 +205,11 @@ var migrations = []migration{
   PRIMARY KEY (node_id, period)
 )`,
 	}},
+
+	{version: 8, name: "v1.0.5-MCP下载次数与字节额度分离", stmts: []string{
+		`ALTER TABLE mcp_file_capabilities ADD COLUMN max_bytes  INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE mcp_file_capabilities ADD COLUMN used_bytes INTEGER NOT NULL DEFAULT 0`,
+	}},
 }
 
 // migrate 把库推到最新版本。

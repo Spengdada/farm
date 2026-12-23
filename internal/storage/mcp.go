@@ -77,6 +77,8 @@ type MCPFileCapability struct {
 	ExpiresAt    time.Time
 	MaxUses      int
 	UsedCount    int
+	MaxBytes     int64
+	UsedBytes    int64
 	RevokedAt    time.Time
 	CreatedAt    time.Time
 }
@@ -506,10 +508,10 @@ func (s *Store) SaveMCPFileCap(ctx context.Context, cap MCPFileCapability) error
 	}
 	return s.write(ctx, func(ctx context.Context, db *sql.DB) error {
 		_, err := db.ExecContext(ctx, `
-INSERT INTO mcp_file_capabilities (token_hash, client_id, user_id, node_id, workspace_id, operation, relative_path, max_size, file_hash, expires_at, max_uses, used_count, revoked_at, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+INSERT INTO mcp_file_capabilities (token_hash, client_id, user_id, node_id, workspace_id, operation, relative_path, max_size, file_hash, expires_at, max_uses, used_count, max_bytes, used_bytes, revoked_at, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?)`,
 			cap.TokenHash, cap.ClientID, cap.UserID, cap.NodeID, cap.WorkspaceID, cap.Operation, cap.RelativePath,
-			cap.MaxSize, cap.FileHash, cap.ExpiresAt.Unix(), cap.MaxUses, now)
+			cap.MaxSize, cap.FileHash, cap.ExpiresAt.Unix(), cap.MaxUses, cap.MaxBytes, now)
 		return err
 	})
 }
@@ -526,10 +528,10 @@ func (s *Store) UseMCPFileCap(ctx context.Context, tokenHash, expectedOp string)
 		var c MCPFileCapability
 		var exp, rev, ca int64
 		err = tx.QueryRowContext(ctx, `
-SELECT id, token_hash, client_id, user_id, node_id, workspace_id, operation, relative_path, max_size, file_hash, expires_at, max_uses, used_count, revoked_at, created_at
+SELECT id, token_hash, client_id, user_id, node_id, workspace_id, operation, relative_path, max_size, file_hash, expires_at, max_uses, used_count, max_bytes, used_bytes, revoked_at, created_at
 FROM mcp_file_capabilities WHERE token_hash=?`, tokenHash).
 			Scan(&c.ID, &c.TokenHash, &c.ClientID, &c.UserID, &c.NodeID, &c.WorkspaceID, &c.Operation, &c.RelativePath,
-				&c.MaxSize, &c.FileHash, &exp, &c.MaxUses, &c.UsedCount, &rev, &ca)
+				&c.MaxSize, &c.FileHash, &exp, &c.MaxUses, &c.UsedCount, &c.MaxBytes, &c.UsedBytes, &rev, &ca)
 		if errors.Is(err, sql.ErrNoRows) {
 			_ = tx.Rollback()
 			return ErrNotFound
@@ -619,15 +621,15 @@ func (s *Store) ListMCPAudits(ctx context.Context, f MCPAuditFilter) ([]MCPAudit
 	return out, rows.Err()
 }
 
-// GetMCPFileCap 校验有效下载/预览会话但不扣减次数（供 HEAD 与多段 Range 复用）。
+// GetMCPFileCap 校验有效下载/上传/预览会话但不扣减次数。
 func (s *Store) GetMCPFileCap(ctx context.Context, tokenHash, expectedOp string) (*MCPFileCapability, error) {
 	var c MCPFileCapability
 	var exp, rev, ca int64
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, token_hash, client_id, user_id, node_id, workspace_id, operation, relative_path, max_size, file_hash, expires_at, max_uses, used_count, revoked_at, created_at
+SELECT id, token_hash, client_id, user_id, node_id, workspace_id, operation, relative_path, max_size, file_hash, expires_at, max_uses, used_count, max_bytes, used_bytes, revoked_at, created_at
 FROM mcp_file_capabilities WHERE token_hash=?`, tokenHash).
 		Scan(&c.ID, &c.TokenHash, &c.ClientID, &c.UserID, &c.NodeID, &c.WorkspaceID, &c.Operation, &c.RelativePath,
-			&c.MaxSize, &c.FileHash, &exp, &c.MaxUses, &c.UsedCount, &rev, &ca)
+			&c.MaxSize, &c.FileHash, &exp, &c.MaxUses, &c.UsedCount, &c.MaxBytes, &c.UsedBytes, &rev, &ca)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -637,8 +639,7 @@ FROM mcp_file_capabilities WHERE token_hash=?`, tokenHash).
 	if c.Operation != expectedOp || rev > 0 || exp < time.Now().Unix() {
 		return nil, ErrNotFound
 	}
-	// download 的 used_count 记录累计字节数，upload/preview 记录使用次数。
-	if expectedOp != "download" && c.UsedCount >= c.MaxUses {
+	if c.UsedCount >= c.MaxUses {
 		return nil, ErrNotFound
 	}
 	c.ExpiresAt = time.Unix(exp, 0)
@@ -646,32 +647,69 @@ FROM mcp_file_capabilities WHERE token_hash=?`, tokenHash).
 	return &c, nil
 }
 
-// AddMCPFileCapBytes 原子累加下载会话已发送字节数（用于限制会话总字节额度）。
-// 复用 used_count 字段记录累计字节（仅在会话型 download 上使用）。
-func (s *Store) AddMCPFileCapBytes(ctx context.Context, id int64, addBytes int64, totalBudget int64) error {
+// ReleaseMCPFileCapUse 在预占后的操作尚未完成即失败（允许重试）时退回一次使用次数。
+func (s *Store) ReleaseMCPFileCapUse(ctx context.Context, id int64) error {
+	return s.write(ctx, func(ctx context.Context, db *sql.DB) error {
+		_, err := db.ExecContext(ctx, `UPDATE mcp_file_capabilities SET used_count = MAX(0, used_count - 1) WHERE id=?`, id)
+		return err
+	})
+}
+
+// ReserveMCPFileCapBytes 在单个事务内原子校验并预占下载会话字节额度，
+// 防止并发下载同时看到相同剩余额度而超额。
+func (s *Store) ReserveMCPFileCapBytes(ctx context.Context, id int64, addBytes int64) error {
 	if addBytes <= 0 {
 		return nil
 	}
+	now := time.Now().Unix()
 	return s.write(ctx, func(ctx context.Context, db *sql.DB) error {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		var used int64
-		if err := tx.QueryRowContext(ctx, `SELECT used_count FROM mcp_file_capabilities WHERE id=?`, id).Scan(&used); err != nil {
+		var usedBytes, maxBytes, exp, rev int64
+		if err := tx.QueryRowContext(ctx, `SELECT used_bytes, max_bytes, expires_at, revoked_at FROM mcp_file_capabilities WHERE id=?`, id).
+			Scan(&usedBytes, &maxBytes, &exp, &rev); err != nil {
 			_ = tx.Rollback()
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
 			return err
 		}
-		if totalBudget > 0 && used+addBytes > totalBudget {
+		if rev > 0 || exp < now {
+			_ = tx.Rollback()
+			return ErrNotFound
+		}
+		if maxBytes > 0 && usedBytes+addBytes > maxBytes {
 			_ = tx.Rollback()
 			return ErrCapLimit
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE mcp_file_capabilities SET used_count = used_count + ? WHERE id=?`, addBytes, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE mcp_file_capabilities SET used_bytes = used_bytes + ? WHERE id=?`, addBytes, id); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
 		return tx.Commit()
 	})
+}
+
+// CommitMCPFileCapBytes 按实际发送字节结算预占额度（多退少补，不小于 0）。
+func (s *Store) CommitMCPFileCapBytes(ctx context.Context, id int64, reservedBytes, actualBytes int64) error {
+	delta := actualBytes - reservedBytes
+	if delta == 0 {
+		return nil
+	}
+	return s.write(ctx, func(ctx context.Context, db *sql.DB) error {
+		_, err := db.ExecContext(ctx, `UPDATE mcp_file_capabilities SET used_bytes = MAX(0, used_bytes + ?) WHERE id=?`, delta, id)
+		return err
+	})
+}
+
+// ReleaseMCPFileCapBytes 释放未使用的预占字节额度。
+func (s *Store) ReleaseMCPFileCapBytes(ctx context.Context, id int64, reservedBytes int64) error {
+	if reservedBytes <= 0 {
+		return nil
+	}
+	return s.CommitMCPFileCapBytes(ctx, id, reservedBytes, 0)
 }
 
 // RevokeMCPFileCap 立即撤销短效文件能力令牌。
