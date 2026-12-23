@@ -98,10 +98,19 @@ func (b *hubMCPBackend) GetWorkspaceSummaries(nodeID string) []protocol.Workspac
 }
 
 // CallWorkspace 经现有 Hub-Agent 认证 WebSocket 链路发送结构化工作区请求并等待响应。
+// 若目标 Agent 未声明 workspace.v1 能力，立即返回明确错误，不傻等超时。
 func (s *Server) CallWorkspace(ctx context.Context, nodeID string, req protocol.WorkspaceRequest) (protocol.WorkspaceResponse, error) {
 	a := s.agent(nodeID)
 	if a == nil {
 		return protocol.WorkspaceResponse{}, fmt.Errorf("节点 %s 离线", nodeID)
+	}
+	if !a.hasWorkspaceCap {
+		return protocol.WorkspaceResponse{
+			RequestID: req.RequestID,
+			OK:        false,
+			ErrorCode: "unsupported_agent",
+			Error:     fmt.Sprintf("节点 %s 的 Agent 版本过旧，不支持 workspace.v1 能力，请先升级 Agent", nodeID),
+		}, nil
 	}
 	if req.RequestID == "" {
 		req.RequestID = newLease()

@@ -58,22 +58,28 @@ var DefaultReadOnlyScopes = []string{
 
 // Options 配置 MCP Gateway。
 type Options struct {
-	Listen              string   // 例如 127.0.0.1:18080
-	PublicURL           string   // 例如 https://mcp.example.com
-	PreviewOrigin       string   // 可选隔离预览域名，例如 https://preview.example.com
-	AllowedHosts        []string // 禁止将任意 Host 当作可信域名
-	AllowedOrigins      []string // CORS 白名单
-	AccessTokenTTL      time.Duration
-	RefreshTokenTTL     time.Duration
-	AuthCodeTTL         time.Duration
-	FileLinkTTL         time.Duration
-	MaxCallsPerMin      int
-	MaxConcurrent       int
-	MaxUploadBytes      int64
-	MeteredDailyBytes   int64
-	MeteredMonthlyBytes int64
-	ShowWorkspacePath   bool
-	TempDir             string
+	Listen               string   // 例如 127.0.0.1:18080
+	PublicURL            string   // 例如 https://mcp.example.com
+	PreviewOrigin        string   // 可选隔离预览域名，例如 https://preview.example.com
+	AllowedHosts         []string // 禁止将任意 Host 当作可信域名
+	AllowedOrigins       []string // CORS 白名单
+	AccessTokenTTL       time.Duration
+	RefreshTokenTTL      time.Duration
+	AuthCodeTTL          time.Duration
+	FileLinkTTL          time.Duration
+	MaxCallsPerMin       int
+	MaxConcurrent        int
+	MaxClients           int
+	OAuthRegisterPerMin  int
+	OAuthAuthorizePerMin int
+	OAuthTokenPerMin     int
+	SessionTTL           time.Duration
+	MaxUploadBytes       int64
+	MaxTransferConc      int
+	MeteredDailyBytes    int64
+	MeteredMonthlyBytes  int64
+	ShowWorkspacePath    bool
+	TempDir              string
 }
 
 func (o *Options) withDefaults() Options {
@@ -101,8 +107,26 @@ func (o *Options) withDefaults() Options {
 	if cp.MaxConcurrent <= 0 {
 		cp.MaxConcurrent = 8
 	}
+	if cp.MaxClients <= 0 {
+		cp.MaxClients = 200
+	}
+	if cp.OAuthRegisterPerMin <= 0 {
+		cp.OAuthRegisterPerMin = 10
+	}
+	if cp.OAuthAuthorizePerMin <= 0 {
+		cp.OAuthAuthorizePerMin = 20
+	}
+	if cp.OAuthTokenPerMin <= 0 {
+		cp.OAuthTokenPerMin = 30
+	}
+	if cp.SessionTTL <= 0 {
+		cp.SessionTTL = 2 * time.Hour
+	}
 	if cp.MaxUploadBytes <= 0 {
 		cp.MaxUploadBytes = 50 << 20 // 50 MiB
+	}
+	if cp.MaxTransferConc <= 0 {
+		cp.MaxTransferConc = 4
 	}
 	if cp.MeteredDailyBytes <= 0 {
 		cp.MeteredDailyBytes = 200 << 20 // 200 MiB
@@ -130,10 +154,40 @@ type Gateway struct {
 	backend Backend
 	log     *slog.Logger
 
-	mu       sync.Mutex
-	sessions map[string]time.Time
-	rates    map[string]*clientRate
-	httpSrv  *http.Server
+	mu          sync.Mutex
+	sessions    map[string]mcpSession
+	rates       map[string]*clientRate
+	oauthRates  map[string]*oauthWindow
+	transferSem chan struct{}
+	asyncTasks  map[string]*asyncTask
+	buildSem    chan struct{}
+	httpSrv     *http.Server
+}
+
+type mcpSession struct {
+	ClientID  string
+	UserID    string
+	ExpiresAt time.Time
+}
+
+type oauthWindow struct {
+	start time.Time
+	count int
+}
+
+type asyncTask struct {
+	ID          string
+	NodeID      string
+	WorkspaceID string
+	ClientID    string
+	UserID      string
+	Task        string
+	Status      string // running | done | failed | timeout | cancelled
+	ExitCode    int
+	Output      string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	cancel      context.CancelFunc
 }
 
 type clientRate struct {
@@ -147,13 +201,53 @@ func New(opt Options, store *storage.Store, backend Backend, log *slog.Logger) *
 	if log == nil {
 		log = slog.Default()
 	}
+	o := opt.withDefaults()
 	return &Gateway{
-		opt:      opt.withDefaults(),
-		store:    store,
-		backend:  backend,
-		log:      log,
-		sessions: make(map[string]time.Time),
-		rates:    make(map[string]*clientRate),
+		opt:         o,
+		store:       store,
+		backend:     backend,
+		log:         log,
+		sessions:    make(map[string]mcpSession),
+		rates:       make(map[string]*clientRate),
+		oauthRates:  make(map[string]*oauthWindow),
+		transferSem: make(chan struct{}, o.MaxTransferConc),
+		asyncTasks:  make(map[string]*asyncTask),
+		buildSem:    make(chan struct{}, 2),
+	}
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return strings.TrimSpace(host)
+}
+
+func (g *Gateway) allowOAuthRate(key string, limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w, ok := g.oauthRates[key]
+	if !ok || now.Sub(w.start) >= time.Minute {
+		g.oauthRates[key] = &oauthWindow{start: now, count: 1}
+		return true
+	}
+	if w.count >= limit {
+		return false
+	}
+	w.count++
+	return true
+}
+
+func (g *Gateway) cleanupExpiredSessions(now time.Time) {
+	for id, s := range g.sessions {
+		if now.After(s.ExpiresAt) {
+			delete(g.sessions, id)
+		}
 	}
 }
 
@@ -373,8 +467,14 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.Header.Get("Mcp-Session-Id")
 	if req.Method == "initialize" {
 		sessionID = newRandomToken(16)
+		now := time.Now()
 		g.mu.Lock()
-		g.sessions[sessionID] = time.Now()
+		g.cleanupExpiredSessions(now)
+		g.sessions[sessionID] = mcpSession{
+			ClientID:  auth.ClientID,
+			UserID:    auth.UserID,
+			ExpiresAt: now.Add(g.opt.SessionTTL),
+		}
 		g.mu.Unlock()
 		w.Header().Set("Mcp-Session-Id", sessionID)
 		result := map[string]any{
@@ -392,7 +492,22 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 有状态 Session 校验：若携带了 Mcp-Session-Id，必须存在、未过期且绑定当前 client+user。
 	if sessionID != "" {
+		now := time.Now()
+		g.mu.Lock()
+		sess, ok := g.sessions[sessionID]
+		if !ok || now.After(sess.ExpiresAt) || sess.ClientID != auth.ClientID || sess.UserID != auth.UserID {
+			if ok && now.After(sess.ExpiresAt) {
+				delete(g.sessions, sessionID)
+			}
+			g.mu.Unlock()
+			writeJSON(w, http.StatusNotFound, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32001, Message: "Session 无效、已过期或不属于当前客户端"}})
+			return
+		}
+		sess.ExpiresAt = now.Add(g.opt.SessionTTL)
+		g.sessions[sessionID] = sess
+		g.mu.Unlock()
 		w.Header().Set("Mcp-Session-Id", sessionID)
 	}
 
@@ -427,16 +542,25 @@ func (g *Gateway) handleMCPGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
-	if _, err := g.authenticateBearer(r); err != nil {
+	auth, err := g.authenticateBearer(r)
+	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	sid := r.Header.Get("Mcp-Session-Id")
-	if sid != "" {
-		g.mu.Lock()
-		delete(g.sessions, sid)
-		g.mu.Unlock()
+	if sid == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
+	g.mu.Lock()
+	sess, ok := g.sessions[sid]
+	if !ok || time.Now().After(sess.ExpiresAt) || sess.ClientID != auth.ClientID || sess.UserID != auth.UserID {
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	delete(g.sessions, sid)
+	g.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 

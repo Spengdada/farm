@@ -334,12 +334,13 @@ func newLease() string {
 // ---------------------------------------------------------------------------
 
 type agentConn struct {
-	nodeID string
-	node   *NodeConfig
-	ws     *protocol.WSConn
-	send   chan *protocol.Envelope
-	closed chan struct{}
-	once   sync.Once
+	nodeID          string
+	node            *NodeConfig
+	ws              *protocol.WSConn
+	send            chan *protocol.Envelope
+	closed          chan struct{}
+	once            sync.Once
+	hasWorkspaceCap bool
 }
 
 func (a *agentConn) close() {
@@ -439,6 +440,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	if len(caps) == 0 {
 		caps = protocol.BaselineCaps()
 	}
+	a.hasWorkspaceCap = protocol.MissingCaps(caps, []string{protocol.CapWorkspace}) == ""
 	nodeView := protocol.NodeView{
 		NodeID:           hello.NodeID,
 		Hostname:         hello.Specs.Hostname,

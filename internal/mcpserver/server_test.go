@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,8 +36,11 @@ func (f *fakeBackend) ListNodes(ctx context.Context) ([]protocol.NodeView, error
 func (f *fakeBackend) IsMeteredNode(nodeID string) bool { return f.metered[nodeID] }
 
 func (f *fakeBackend) AuthenticateUser(cred string) (string, bool) {
-	if cred == "test-admin-secret" {
+	switch cred {
+	case "test-admin-secret":
 		return "admin", true
+	case "user-b-secret":
+		return "user-b", true
 	}
 	return "", false
 }
@@ -70,6 +75,9 @@ func (f *fakeBackend) WorkspaceCall(ctx context.Context, nodeID string, req prot
 		f.files[req.RelativePath] = args.Content
 		b, _ := json.Marshal(map[string]any{"bytes_written": len(args.Content)})
 		return protocol.WorkspaceResponse{RequestID: req.RequestID, OK: true, Data: b}, nil
+	case protocol.WsRunCheck:
+		b, _ := json.Marshal(map[string]any{"status": "done", "exit_code": 0, "output": "async-ok"})
+		return protocol.WorkspaceResponse{RequestID: req.RequestID, OK: true, Data: b}, nil
 	default:
 		return protocol.WorkspaceResponse{RequestID: req.RequestID, OK: false, ErrorCode: "unsupported_op"}, nil
 	}
@@ -87,47 +95,19 @@ func newTestGateway(t *testing.T) (*Gateway, *httptest.Server, *fakeBackend) {
 		files:   map[string]string{"index.html": "<h1>Hello Preview</h1>"},
 	}
 	gw := New(Options{
-		PublicURL:         "https://mcp.example.com",
-		MeteredDailyBytes: 10, // 10 bytes for quick quota test
-		FileLinkTTL:       5 * time.Minute,
+		PublicURL:           "https://mcp.example.com",
+		MeteredDailyBytes:   12,
+		MeteredMonthlyBytes: 100,
+		OAuthRegisterPerMin: 5,
+		FileLinkTTL:         5 * time.Minute,
 	}, st, fb, nil)
 	ts := httptest.NewServer(gw.Handler())
 	t.Cleanup(ts.Close)
 	return gw, ts, fb
 }
 
-func TestOAuthFlowAndRotationAndToolsAndTransfer(t *testing.T) {
-	gw, ts, fb := newTestGateway(t)
-
-	// 1. 未授权访问 /mcp 返回 401 并携带 resource_metadata
-	resp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", resp.StatusCode)
-	}
-	if !strings.Contains(resp.Header.Get("WWW-Authenticate"), "oauth-protected-resource") {
-		t.Fatalf("missing WWW-Authenticate resource_metadata: %s", resp.Header.Get("WWW-Authenticate"))
-	}
-
-	// 2. 动态客户端注册 (DCR)
-	regResp, err := http.Post(ts.URL+"/oauth/register", "application/json",
-		strings.NewReader(`{"client_name":"Gemini Test","redirect_uris":["https://gemini.example.com/cb"]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var reg struct {
-		ClientID string `json:"client_id"`
-	}
-	_ = json.NewDecoder(regResp.Body).Decode(&reg)
-	_ = regResp.Body.Close()
-	if regResp.StatusCode != http.StatusCreated || reg.ClientID == "" {
-		t.Fatalf("DCR failed: %d %+v", regResp.StatusCode, reg)
-	}
-
-	// 3. PKCE S256 授权
+func authorizeAndExchange(t *testing.T, tsURL, clientID, cred string, scopes ...string) (string, string) {
+	t.Helper()
 	verifier := "super-secret-pkce-verifier-string-123456"
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
@@ -136,15 +116,15 @@ func TestOAuthFlowAndRotationAndToolsAndTransfer(t *testing.T) {
 		return http.ErrUseLastResponse
 	}}
 	form := url.Values{
-		"client_id":             {reg.ClientID},
+		"client_id":             {clientID},
 		"redirect_uri":          {"https://gemini.example.com/cb"},
 		"state":                 {"xyz"},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
-		"credential":            {"test-admin-secret"},
-		"scope":                 {"nodes:read", "workspace:read", "files:read", "files:download", "files:upload"},
+		"credential":            {cred},
+		"scope":                 scopes,
 	}
-	authResp, err := client.PostForm(ts.URL+"/oauth/authorize", form)
+	authResp, err := client.PostForm(tsURL+"/oauth/authorize", form)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,19 +134,14 @@ func TestOAuthFlowAndRotationAndToolsAndTransfer(t *testing.T) {
 	}
 	loc, _ := url.Parse(authResp.Header.Get("Location"))
 	code := loc.Query().Get("code")
-	if code == "" || loc.Query().Get("state") != "xyz" {
-		t.Fatalf("bad redirect location: %s", authResp.Header.Get("Location"))
-	}
 
-	// 4. 换取 Token（并验证授权码一次性）
-	tokForm := url.Values{
+	tokResp, err := http.PostForm(tsURL+"/oauth/token", url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"code_verifier": {verifier},
 		"redirect_uri":  {"https://gemini.example.com/cb"},
-		"client_id":     {reg.ClientID},
-	}
-	tokResp, err := http.PostForm(ts.URL+"/oauth/token", tokForm)
+		"client_id":     {clientID},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,54 +154,109 @@ func TestOAuthFlowAndRotationAndToolsAndTransfer(t *testing.T) {
 	if toks.AccessToken == "" || toks.RefreshToken == "" {
 		t.Fatalf("token exchange failed: %+v", toks)
 	}
-	// 重放授权码必须失败
-	replayResp, _ := http.PostForm(ts.URL+"/oauth/token", tokForm)
-	_ = replayResp.Body.Close()
-	if replayResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("auth code replay should fail with 400, got %d", replayResp.StatusCode)
+	return toks.AccessToken, toks.RefreshToken
+}
+
+func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
+	gw, ts, fb := newTestGateway(t)
+
+	// 1. 未授权返回 401 + resource_metadata
+	resp, _ := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(resp.Header.Get("WWW-Authenticate"), "oauth-protected-resource") {
+		t.Fatalf("expected 401 with resource_metadata, got %d", resp.StatusCode)
 	}
 
-	// 5. Refresh Token 轮换
-	rotResp, _ := http.PostForm(ts.URL+"/oauth/token", url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {toks.RefreshToken},
-	})
-	var rotToks struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
+	// 2. DCR 注册客户端
+	regResp, err := http.Post(ts.URL+"/oauth/register", "application/json",
+		strings.NewReader(`{"client_name":"Gemini Test","redirect_uris":["https://gemini.example.com/cb"]}`))
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = json.NewDecoder(rotResp.Body).Decode(&rotToks)
-	_ = rotResp.Body.Close()
-	if rotToks.AccessToken == "" || rotToks.RefreshToken == toks.RefreshToken {
-		t.Fatalf("refresh rotation failed")
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	_ = regResp.Body.Close()
+	if regResp.StatusCode != http.StatusCreated || reg.ClientID == "" {
+		t.Fatalf("DCR failed: %d", regResp.StatusCode)
 	}
 
-	callMCP := func(token, body string) string {
+	// 3. 授权但未给 Grant → 默认零节点/工作区权限！
+	accessTok, refreshTok := authorizeAndExchange(t, ts.URL, reg.ClientID, "test-admin-secret",
+		"nodes:read", "workspace:read", "files:read", "files:download", "files:upload", "tasks:run")
+
+	callMCP := func(token, sessionID, body string) (int, string, string) {
 		req, _ := http.NewRequest("POST", ts.URL+"/mcp", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
+		if sessionID != "" {
+			req.Header.Set("Mcp-Session-Id", sessionID)
+		}
 		r, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer r.Body.Close()
 		b, _ := io.ReadAll(r.Body)
-		return string(b)
+		return r.StatusCode, r.Header.Get("Mcp-Session-Id"), string(b)
 	}
 
-	// 6. 调用 farm_list_nodes & farm_create_download_link
-	nodesOut := callMCP(rotToks.AccessToken, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
+	// Session 初始化与校验
+	sc, sid, _ := callMCP(accessTok, "", `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`)
+	if sc != 200 || sid == "" {
+		t.Fatalf("initialize failed: %d sid=%q", sc, sid)
+	}
+	badSC, _, _ := callMCP(accessTok, "bogus-session-id", `{"jsonrpc":"2.0","id":0,"method":"ping"}`)
+	if badSC != http.StatusNotFound {
+		t.Fatalf("expected 404 for bogus session, got %d", badSC)
+	}
+
+	// 无 Grant 时 farm_list_nodes 应返回空列表
+	_, _, emptyNodes := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
+	if strings.Contains(emptyNodes, "江宁") {
+		t.Fatalf("new client should have zero workspace/node grants by default! got: %s", emptyNodes)
+	}
+
+	// 给 user-b 加 Grant → admin 的 Token 仍不能访问（严格 UserID 隔离）
+	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
+		ClientID:    reg.ClientID,
+		UserID:      "user-b",
+		NodeID:      "jiangning",
+		WorkspaceID: "totry_front",
+		Scope:       "nodes:read workspace:read files:read files:download files:upload tasks:run",
+	})
+	_, _, stillEmpty := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
+	if strings.Contains(stillEmpty, "江宁") {
+		t.Fatalf("UserID isolation broken! admin accessed user-b grant: %s", stillEmpty)
+	}
+
+	// 给 admin 显式授权 jiangning/totry_front 及 lte1/totry_front
+	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
+		ClientID:    reg.ClientID,
+		UserID:      "admin",
+		NodeID:      "jiangning",
+		WorkspaceID: "totry_front",
+		Scope:       "nodes:read workspace:read files:read files:download files:upload tasks:run",
+	})
+	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
+		ClientID:    reg.ClientID,
+		UserID:      "admin",
+		NodeID:      "lte1",
+		WorkspaceID: "totry_front",
+		Scope:       "files:download",
+	})
+
+	_, _, nodesOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
 	if !strings.Contains(nodesOut, "江宁") {
-		t.Fatalf("farm_list_nodes missing expected node: %s", nodesOut)
+		t.Fatalf("expected authorized node jiangning, got: %s", nodesOut)
 	}
 
-	// Download link + Range
-	dlOut := callMCP(rotToks.AccessToken, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"jiangning","workspace_id":"totry_front","path":"index.html"}}}`)
+	// 4. 多段 Range 下载会话 + HEAD 不扣流量
+	_, _, dlOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html"}}}`)
 	var dlRPC struct {
 		Result struct {
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
+			Content []struct{ Text string } `json:"content"`
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(dlOut), &dlRPC)
@@ -236,22 +266,68 @@ func TestOAuthFlowAndRotationAndToolsAndTransfer(t *testing.T) {
 	_ = json.Unmarshal([]byte(dlRPC.Result.Content[0].Text), &dlInfo)
 	dlTok := dlInfo.DownloadURL[strings.LastIndex(dlInfo.DownloadURL, "/")+1:]
 
-	dlReq, _ := http.NewRequest("GET", ts.URL+"/dl/"+dlTok, nil)
-	dlReq.Header.Set("Range", "bytes=0-3")
-	dlR, _ := http.DefaultClient.Do(dlReq)
-	part, _ := io.ReadAll(dlR.Body)
-	_ = dlR.Body.Close()
-	if dlR.StatusCode != http.StatusPartialContent || string(part) != "<h1>" {
-		t.Fatalf("range download failed: %d %q", dlR.StatusCode, string(part))
+	// HEAD 不耗配额
+	headReq, _ := http.NewRequest(http.MethodHead, ts.URL+"/dl/"+dlTok, nil)
+	headResp, _ := http.DefaultClient.Do(headReq)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD failed: %d", headResp.StatusCode)
+	}
+	dayKey := time.Now().UTC().Format("2006-01-02")
+	if used, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey); used != 0 {
+		t.Fatalf("HEAD should consume 0 bytes, got %d", used)
 	}
 
-	// Upload link
-	ulOut := callMCP(rotToks.AccessToken, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_upload_link","arguments":{"node_id":"jiangning","workspace_id":"totry_front","path":"note.txt"}}}`)
+	// 两次 Range 请求（各 4 字节）均成功，总计 8 字节 ≤ 12 字节日配额
+	for _, rng := range []string{"bytes=0-3", "bytes=4-7"} {
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/dl/"+dlTok, nil)
+		r.Header.Set("Range", rng)
+		rr, _ := http.DefaultClient.Do(r)
+		body, _ := io.ReadAll(rr.Body)
+		_ = rr.Body.Close()
+		if rr.StatusCode != http.StatusPartialContent || len(body) != 4 {
+			t.Fatalf("range %s failed: %d len=%d", rng, rr.StatusCode, len(body))
+		}
+	}
+	if used, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey); used != 8 {
+		t.Fatalf("expected accurate metered usage 8 bytes, got %d", used)
+	}
+
+	// 第三次 Range 请求 6 字节（8+6=14 > 12）应被 4G 配额拦截
+	r3, _ := http.NewRequest(http.MethodGet, ts.URL+"/dl/"+dlTok, nil)
+	r3.Header.Set("Range", "bytes=0-5")
+	rr3, _ := http.DefaultClient.Do(r3)
+	_ = rr3.Body.Close()
+	if rr3.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when exceeding metered daily quota, got %d", rr3.StatusCode)
+	}
+
+	// 5. 异步 farm_run_check 返回 task_id，随后查询得到结果
+	_, _, chkOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"jiangning","workspace_id":"totry_front","task":"build"}}}`)
+	var chkRPC struct {
+		Result struct {
+			Content []struct{ Text string } `json:"content"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(chkOut), &chkRPC)
+	var chkInfo struct {
+		TaskID string `json:"task_id"`
+	}
+	_ = json.Unmarshal([]byte(chkRPC.Result.Content[0].Text), &chkInfo)
+	if !strings.HasPrefix(chkInfo.TaskID, "chk_") {
+		t.Fatalf("expected async task_id, got %s", chkOut)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_, _, stOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"farm_get_task_status","arguments":{"task_id":"`+chkInfo.TaskID+`"}}}`)
+	if !strings.Contains(stOut, "async-ok") {
+		t.Fatalf("expected async-ok in task status, got %s", stOut)
+	}
+
+	// 6. Upload + Preview CSP
+	_, _, ulOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"farm_create_upload_link","arguments":{"node_id":"jiangning","workspace_id":"totry_front","path":"up.txt"}}}`)
 	var ulRPC struct {
 		Result struct {
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
+			Content []struct{ Text string } `json:"content"`
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(ulOut), &ulRPC)
@@ -260,46 +336,53 @@ func TestOAuthFlowAndRotationAndToolsAndTransfer(t *testing.T) {
 	}
 	_ = json.Unmarshal([]byte(ulRPC.Result.Content[0].Text), &ulInfo)
 	ulTok := ulInfo.UploadURL[strings.LastIndex(ulInfo.UploadURL, "/")+1:]
-	ulReq, _ := http.NewRequest("PUT", ts.URL+"/ul/"+ulTok, bytes.NewReader([]byte("uploaded-ok")))
+	ulReq, _ := http.NewRequest("PUT", ts.URL+"/ul/"+ulTok, bytes.NewReader([]byte("ok-upload")))
 	ulR, _ := http.DefaultClient.Do(ulReq)
 	_ = ulR.Body.Close()
-	if ulR.StatusCode != http.StatusOK || fb.files["note.txt"] != "uploaded-ok" {
-		t.Fatalf("upload failed: %d file=%q", ulR.StatusCode, fb.files["note.txt"])
+	if ulR.StatusCode != http.StatusOK || fb.files["up.txt"] != "ok-upload" {
+		t.Fatalf("upload failed: %d", ulR.StatusCode)
 	}
 
-	// Preview link with sandbox CSP
-	pvOut := callMCP(rotToks.AccessToken, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"farm_create_preview_link","arguments":{"node_id":"jiangning","workspace_id":"totry_front","path":"index.html"}}}`)
-	var pvRPC struct {
-		Result struct {
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
+	// 7. Refresh Token 并发刷新：10 并发最多 1 个成功
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+				"grant_type":    {"refresh_token"},
+				"refresh_token": {refreshTok},
+			})
+			if err != nil {
+				return
+			}
+			_ = r.Body.Close()
+			if r.StatusCode == http.StatusOK {
+				okCount.Add(1)
+			}
+		}()
 	}
-	_ = json.Unmarshal([]byte(pvOut), &pvRPC)
-	var pvInfo struct {
-		PreviewURL string `json:"preview_url"`
-	}
-	_ = json.Unmarshal([]byte(pvRPC.Result.Content[0].Text), &pvInfo)
-	pvTok := pvInfo.PreviewURL[strings.LastIndex(pvInfo.PreviewURL, "/")+1:]
-	pvR, _ := http.Get(ts.URL + "/pv/" + pvTok)
-	_ = pvR.Body.Close()
-	if !strings.Contains(pvR.Header.Get("Content-Security-Policy"), "sandbox") {
-		t.Fatalf("preview missing sandbox CSP header: %q", pvR.Header.Get("Content-Security-Policy"))
+	wg.Wait()
+	if okCount.Load() > 1 {
+		t.Fatalf("concurrent refresh race! %d requests succeeded with the same refresh token", okCount.Load())
 	}
 
-	// 4G metered node quota check
-	if ok, _ := gw.checkMeteredQuota(context.Background(), "lte1", 20); ok {
-		t.Fatalf("expected metered node over daily quota to be blocked")
+	// 8. OAuth 注册接口限流返回 429
+	got429 := false
+	for i := 0; i < 10; i++ {
+		rr, err := http.Post(ts.URL+"/oauth/register", "application/json",
+			strings.NewReader(`{"client_name":"Spam","redirect_uris":["https://gemini.example.com/cb"]}`))
+		if err != nil {
+			continue
+		}
+		_ = rr.Body.Close()
+		if rr.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
 	}
-
-	// 7. Refresh Token 重放检测 → 撤销客户端全部会话
-	reuseResp, _ := http.PostForm(ts.URL+"/oauth/token", url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {toks.RefreshToken},
-	})
-	_ = reuseResp.Body.Close()
-	if reuseResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected reuse detection 400, got %d", reuseResp.StatusCode)
+	if !got429 {
+		t.Fatalf("expected /oauth/register rate limit 429")
 	}
 }

@@ -315,7 +315,10 @@ func (e *Executor) readFile(ws *Config, req protocol.WorkspaceRequest) protocol.
 	sum := sha256.Sum256(raw)
 	shaHex := hex.EncodeToString(sum[:])
 
-	content := string(raw)
+	rawContent := string(raw)
+	redactedContent := redact.Text(rawContent)
+	wasRedacted := redactedContent != rawContent
+	content := redactedContent
 	totalLines := strings.Count(content, "\n") + 1
 	if content == "" {
 		totalLines = 0
@@ -350,7 +353,8 @@ func (e *Executor) readFile(ws *Config, req protocol.WorkspaceRequest) protocol.
 		"sha256":       shaHex,
 		"total_lines":  totalLines,
 		"truncated":    truncated,
-		"content":      redact.Text(content),
+		"redacted":     wasRedacted,
+		"content":      content,
 	})
 }
 
@@ -669,7 +673,7 @@ func (e *Executor) writeFile(ws *Config, req protocol.WorkspaceRequest) protocol
 		return errResp(req.RequestID, "conflict", "期望文件存在但目标文件不存在")
 	}
 
-	if err := atomicWriteFile(absPath, data, 0o644); err != nil {
+	if err := atomicWriteFile(ws, absPath, data, 0o644); err != nil {
 		return errResp(req.RequestID, "io_error", err.Error())
 	}
 	afterSum := sha256.Sum256(data)
@@ -736,7 +740,7 @@ func (e *Executor) applyPatch(ws *Config, req protocol.WorkspaceRequest) protoco
 	afterSum := sha256.Sum256([]byte(patched))
 	afterSHA := hex.EncodeToString(afterSum[:])
 	if !dryRun {
-		if err := atomicWriteFile(absPath, []byte(patched), 0o644); err != nil {
+		if err := atomicWriteFile(ws, absPath, []byte(patched), 0o644); err != nil {
 			return errResp(req.RequestID, "io_error", err.Error())
 		}
 	}
@@ -752,10 +756,16 @@ func (e *Executor) applyPatch(ws *Config, req protocol.WorkspaceRequest) protoco
 	})
 }
 
-func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
+func atomicWriteFile(ws *Config, target string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	// 创建目录后再次校验父目录与目标路径真实位置，降低并发替换竞态。
+	if rel, rerr := filepath.Rel(ws.RootPath, target); rerr != nil {
+		return ErrPathEscape
+	} else if _, _, verr := ws.ResolvePath(rel, true); verr != nil {
+		return verr
 	}
 	tmp, err := os.CreateTemp(dir, ".farm-mcp-*.tmp")
 	if err != nil {
@@ -781,6 +791,10 @@ func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	}
 	if err := os.Chmod(tmpName, perm); err != nil {
 		return err
+	}
+	// rename 前最后一次复核目标未被替换成 symlink / junction。
+	if fi, lerr := os.Lstat(target); lerr == nil && isLinkOrReparse(target, fi) {
+		return ErrPathEscape
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		return err

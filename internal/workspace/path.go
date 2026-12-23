@@ -172,13 +172,13 @@ func (c *Config) ResolvePath(rel string, checkSensitive bool) (absPath string, r
 		return "", "", ErrPathEscape
 	}
 
-	// 逐级检查是否存在符号链接/重解析点（目标本身可以尚不存在）。
+	// 逐级检查是否存在符号链接 / Windows Junction / Reparse Point（目标本身可以尚不存在）。
 	cur := abs
 	rootClean := filepath.Clean(c.RootPath)
 	for {
 		if fi, lerr := os.Lstat(cur); lerr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return "", "", fmt.Errorf("%w: 不允许通过符号链接访问", ErrPathEscape)
+			if isLinkOrReparse(cur, fi) {
+				return "", "", fmt.Errorf("%w: 不允许通过符号链接或 Junction 访问", ErrPathEscape)
 			}
 		} else if !errors.Is(lerr, fs.ErrNotExist) {
 			return "", "", fmt.Errorf("%w: %v", ErrInvalidPath, lerr)

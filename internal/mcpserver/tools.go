@@ -33,9 +33,15 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 	}
 }
 
-func strProp(desc string) map[string]any  { return map[string]any{"type": "string", "description": desc} }
-func intProp(desc string) map[string]any  { return map[string]any{"type": "integer", "description": desc} }
-func boolProp(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+func intProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+func boolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
 
 func (g *Gateway) allToolDefs() []toolDef {
 	return []toolDef{
@@ -355,10 +361,42 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 		audit("list_workspaces", "ok", "")
 		return textResult(map[string]any{"node_id": nodeID, "workspaces": filtered}, false)
 
+	case "farm_run_check":
+		if nodeID == "" || wsID == "" {
+			return textResult("缺少 node_id 或 workspace_id", true)
+		}
+		if !auth.hasGrant(nodeID, wsID, "tasks:run") {
+			audit("run_check", "denied", "grant_denied")
+			return textResult("无权在该工作区执行检查任务", true)
+		}
+		taskName := argStr(args, "task")
+		if taskName == "" {
+			return textResult("缺少 task", true)
+		}
+		return g.startAsyncCheck(auth, nodeID, wsID, taskName, audit)
+
 	case "farm_get_task_status":
 		taskID := argStr(args, "task_id")
 		if taskID == "" {
 			return textResult("缺少 task_id", true)
+		}
+		// 优先查询异步 MCP 构建/检查任务
+		if at := g.getAsyncTask(taskID); at != nil {
+			if at.ClientID != auth.ClientID || at.UserID != auth.UserID {
+				audit("get_task_status", "denied", "grant_denied")
+				return textResult("无权查看该任务", true)
+			}
+			audit("get_task_status", "ok", "")
+			return textResult(map[string]any{
+				"task_id":      at.ID,
+				"node_id":      at.NodeID,
+				"workspace_id": at.WorkspaceID,
+				"task":         at.Task,
+				"status":       at.Status,
+				"exit_code":    at.ExitCode,
+				"output":       redact.Text(at.Output),
+				"updated_at":   at.UpdatedAt.UTC().Format(time.RFC3339),
+			}, false)
 		}
 		j, err := g.backend.GetJob(ctx, taskID)
 		if err != nil {
@@ -458,4 +496,95 @@ func stripRoutingArgs(args map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName string, audit func(op, result, errCode string)) map[string]any {
+	select {
+	case g.buildSem <- struct{}{}:
+	default:
+		audit("run_check", "denied", "concurrency_limit")
+		return textResult("并发构建检查任务已达上限，请等待现有任务完成后再试", true)
+	}
+	taskID := "chk_" + newRandomToken(10)
+	tctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	now := time.Now()
+	at := &asyncTask{
+		ID:          taskID,
+		NodeID:      nodeID,
+		WorkspaceID: wsID,
+		ClientID:    auth.ClientID,
+		UserID:      auth.UserID,
+		Task:        taskName,
+		Status:      "running",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		cancel:      cancel,
+	}
+	g.mu.Lock()
+	g.asyncTasks[taskID] = at
+	g.mu.Unlock()
+
+	audit("run_check", "accepted", "")
+	go func() {
+		defer func() {
+			cancel()
+			<-g.buildSem
+		}()
+		argsBytes, _ := json.Marshal(map[string]any{"task": taskName})
+		resp, err := g.backend.WorkspaceCall(tctx, nodeID, protocol.WorkspaceRequest{
+			RequestID:   taskID,
+			Operation:   protocol.WsRunCheck,
+			WorkspaceID: wsID,
+			Args:        argsBytes,
+			Deadline:    time.Now().Add(3 * time.Minute),
+		})
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		at.UpdatedAt = time.Now()
+		if err != nil {
+			at.Status = "failed"
+			at.ExitCode = -1
+			at.Output = redact.Text(err.Error())
+			return
+		}
+		if !resp.OK {
+			at.Status = "failed"
+			at.ExitCode = -1
+			at.Output = redact.Text(resp.Error)
+			return
+		}
+		var out struct {
+			Status   string `json:"status"`
+			ExitCode int    `json:"exit_code"`
+			Output   string `json:"output"`
+		}
+		_ = json.Unmarshal(resp.Data, &out)
+		if out.Status != "" {
+			at.Status = out.Status
+		} else {
+			at.Status = "done"
+		}
+		at.ExitCode = out.ExitCode
+		at.Output = redact.Text(out.Output)
+	}()
+
+	return textResult(map[string]any{
+		"task_id":      taskID,
+		"node_id":      nodeID,
+		"workspace_id": wsID,
+		"task":         taskName,
+		"status":       "running",
+		"message":      "任务已异步提交，请调用 farm_get_task_status 查询状态与结果",
+	}, false)
+}
+
+func (g *Gateway) getAsyncTask(id string) *asyncTask {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	at, ok := g.asyncTasks[id]
+	if !ok {
+		return nil
+	}
+	cp := *at
+	return &cp
 }

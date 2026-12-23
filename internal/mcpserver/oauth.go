@@ -27,7 +27,8 @@ func (a *authContext) hasScope(scope string) bool {
 	return a.Scopes[scope]
 }
 
-// hasGrant 检查该客户端是否被授权访问指定节点/工作区及所需 scope。
+// hasGrant 检查该客户端+用户是否被显式授权访问指定节点/工作区及所需 scope。
+// 必须同时校验 ClientID、UserID、NodeID、WorkspaceID 和 Scope。
 func (a *authContext) hasGrant(nodeID, workspaceID, scope string) bool {
 	if !a.hasScope(scope) {
 		return false
@@ -36,6 +37,9 @@ func (a *authContext) hasGrant(nodeID, workspaceID, scope string) bool {
 		return false
 	}
 	for _, g := range a.Grants {
+		if g.ClientID != a.ClientID || g.UserID != a.UserID {
+			continue
+		}
 		if g.NodeID != "*" && g.NodeID != nodeID {
 			continue
 		}
@@ -101,6 +105,16 @@ func (g *Gateway) handleAuthServerMeta(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (g *Gateway) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
+	if !g.allowOAuthRate("reg:"+clientIP(r), g.opt.OAuthRegisterPerMin) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited", "error_description": "注册请求过于频繁"})
+		return
+	}
+	if g.opt.MaxClients > 0 {
+		if n, err := g.store.CountMCPClients(r.Context()); err == nil && n >= g.opt.MaxClients {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "client_limit_reached", "error_description": "已达最大 OAuth 客户端注册上限"})
+			return
+		}
+	}
 	var req struct {
 		ClientName   string   `json:"client_name"`
 		RedirectURIs []string `json:"redirect_uris"`
@@ -133,6 +147,12 @@ func (g *Gateway) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
+	g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
+		ClientID:  clientID,
+		ToolName:  "oauth",
+		Operation: "client_register",
+		Result:    "ok",
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  clientID,
 		"client_name":                name,
@@ -247,6 +267,10 @@ func (g *Gateway) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 }
 
 func (g *Gateway) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	if !g.allowOAuthRate("auth:"+clientIP(r), g.opt.OAuthAuthorizePerMin) {
+		http.Error(w, "授权请求过于频繁，请稍后再试", http.StatusTooManyRequests)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
@@ -275,6 +299,13 @@ func (g *Gateway) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 
 	userID, ok := g.backend.AuthenticateUser(cred)
 	if !ok {
+		g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
+			ClientID:  clientID,
+			ToolName:  "oauth",
+			Operation: "authorize",
+			Result:    "denied",
+			ErrorCode: "bad_credential",
+		})
 		http.Error(w, "认证失败：令牌或密码无效", http.StatusUnauthorized)
 		return
 	}
@@ -299,13 +330,14 @@ func (g *Gateway) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// 首次授权自动创建对应作用域的 grant（管理员后续可在 UI 精细收紧）。
-	_, _ = g.store.AddMCPGrant(r.Context(), storage.MCPGrant{
-		ClientID:    clientID,
-		UserID:      userID,
-		NodeID:      "*",
-		WorkspaceID: "*",
-		Scope:       scopeStr,
+	// 安全默认：首次 OAuth 授权不再默认创建 NodeID="*" / WorkspaceID="*" 通配授权！
+	// 新客户端默认零工作区权限，需由管理员在 Farm 管理界面明确授权指定节点与工作区。
+	g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
+		UserID:    userID,
+		ClientID:  clientID,
+		ToolName:  "oauth",
+		Operation: "authorize",
+		Result:    "ok",
 	})
 
 	u, _ := url.Parse(redirectURI)
@@ -348,9 +380,19 @@ func filterValidScopes(in []string) string {
 // ---------------------------------------------------------------------------
 
 func (g *Gateway) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	if !g.allowOAuthRate("tok:"+clientIP(r), g.opt.OAuthTokenPerMin) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
+	}
+	if cid := r.FormValue("client_id"); cid != "" {
+		if !g.allowOAuthRate("tokc:"+cid, g.opt.OAuthTokenPerMin) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+			return
+		}
 	}
 	grantType := r.FormValue("grant_type")
 	switch grantType {
@@ -398,30 +440,63 @@ func (g *Gateway) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	hash := storage.HashMCPToken(raw)
-	tok, err := g.store.GetMCPToken(r.Context(), hash)
-	if err != nil || tok.TokenType != "refresh" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
-		return
-	}
-	// Reuse detection: 已撤销的 Refresh Token 被重放 → 撤销该客户端全部令牌。
-	if !tok.RevokedAt.IsZero() {
-		_ = g.store.RevokeMCPClientTokens(r.Context(), tok.ClientID)
+	oldHash := storage.HashMCPToken(raw)
+	accessRaw := "fma_" + newRandomToken(24)
+	refreshRaw := "fmr_" + newRandomToken(24)
+	now := time.Now()
+
+	oldTok, err := g.store.RotateMCPRefreshToken(r.Context(), oldHash, storage.MCPToken{
+		TokenHash: storage.HashMCPToken(accessRaw),
+		TokenType: "access",
+		ExpiresAt: now.Add(g.opt.AccessTokenTTL),
+	}, storage.MCPToken{
+		TokenHash: storage.HashMCPToken(refreshRaw),
+		TokenType: "refresh",
+		ExpiresAt: now.Add(g.opt.RefreshTokenTTL),
+	})
+	if errors.Is(err, storage.ErrTokenReused) {
+		cid := ""
+		uid := ""
+		if oldTok != nil {
+			cid = oldTok.ClientID
+			uid = oldTok.UserID
+		}
+		g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
+			UserID:    uid,
+			ClientID:  cid,
+			ToolName:  "oauth",
+			Operation: "refresh_reuse",
+			Result:    "denied",
+			ErrorCode: "token_reused",
+		})
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "检测到旧令牌重放，已撤销会话"})
 		return
 	}
-	if time.Now().After(tok.ExpiresAt) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "refresh_token 已过期"})
+	if err != nil {
+		g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
+			ToolName:  "oauth",
+			Operation: "refresh",
+			Result:    "denied",
+			ErrorCode: "invalid_grant",
+		})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "refresh_token 无效或已过期"})
 		return
 	}
-	client, err := g.store.GetMCPClient(r.Context(), tok.ClientID)
-	if err != nil || client.Disabled {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
-		return
-	}
-	// 轮换：立即作废旧 Refresh Token。
-	_ = g.store.RevokeMCPToken(r.Context(), hash)
-	g.issueTokenPair(w, r.Context(), tok.ClientID, tok.UserID, tok.Scope, hash)
+	g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
+		UserID:    oldTok.UserID,
+		ClientID:  oldTok.ClientID,
+		ToolName:  "oauth",
+		Operation: "refresh",
+		Result:    "ok",
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token":  accessRaw,
+		"token_type":    "Bearer",
+		"expires_in":    int(g.opt.AccessTokenTTL.Seconds()),
+		"refresh_token": refreshRaw,
+		"scope":         oldTok.Scope,
+	})
 }
 
 func (g *Gateway) issueTokenPair(w http.ResponseWriter, ctx context.Context, clientID, userID, scope, rotatedFrom string) {
@@ -503,7 +578,7 @@ func (g *Gateway) authenticateBearer(r *http.Request) (*authContext, error) {
 	if err != nil || client.Disabled {
 		return nil, errors.New("客户端已禁用")
 	}
-	grants, _ := g.store.ListMCPGrants(r.Context(), tok.ClientID)
+	grants, _ := g.store.ListMCPGrantsForUser(r.Context(), tok.ClientID, tok.UserID)
 	return &authContext{
 		ClientID: tok.ClientID,
 		UserID:   tok.UserID,
