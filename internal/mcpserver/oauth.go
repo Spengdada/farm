@@ -267,7 +267,14 @@ input[type=password]:focus{
 .scope-label{font-size:13px;font-weight:500;color:var(--text)}
 .scope-code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:var(--muted);flex:0 0 auto}
 .badge-warn{font-size:10.5px;font-weight:600;color:var(--warn);background:var(--warn-bg);padding:2px 7px;border-radius:999px}
-.actions{margin-top:20px;display:flex;flex-direction:column;gap:10px}
+.actions{margin-top:20px;display:grid;grid-template-columns:1fr 1.6fr;gap:10px}
+.btn-deny{
+  height:44px;border-radius:999px;border:1px solid var(--border-strong);
+  background:var(--surface);color:var(--sub);font-size:14px;font-weight:600;
+  cursor:pointer;transition:background .15s,border-color .15s,transform .1s;
+}
+.btn-deny:hover{background:var(--border);color:var(--text)}
+.btn-deny:active{transform:scale(.99)}
 button[type=submit]{
   width:100%;height:44px;border:0;border-radius:999px;
   background:var(--accent);color:#fff;font-size:14.5px;font-weight:600;
@@ -291,7 +298,7 @@ button[type=submit]:active{transform:scale(.99)}
     <h1>连接 {{.ClientName}} 到 Farm</h1>
   </div>
 </div>
-<p class="desc">通过 OAuth 2.1 + PKCE 安全接入。授权后默认无节点访问权限，需在 Farm 控制台「设置 → MCP 接入 → 授权」中按需放行。</p>
+<p class="desc">通过 OAuth 2.1 + PKCE 安全接入。授权后默认无节点访问权限，需在 Farm 控制台「MCP → 授权」中按需放行。</p>
 <div class="client-pill">客户端 ID <code>{{.ClientID}}</code></div>
 {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
 <form method="POST" action="/oauth/authorize">
@@ -311,10 +318,11 @@ button[type=submit]:active{transform:scale(.99)}
 {{range .WriteScopes}}<label class="scope"><span class="scope-left"><input type="checkbox" name="scope" value="{{.Name}}" {{if .Checked}}checked{{end}}><span class="scope-label">{{.Label}}</span></span><span class="scope-code">{{.Name}}</span></label>{{end}}
 </div>
 <div class="actions">
-  <button type="submit">允许连接</button>
+  <button type="submit" name="decision" value="deny" class="btn-deny" formnovalidate>拒绝</button>
+  <button type="submit" name="decision" value="allow">允许连接</button>
 </div>
 </form>
-<p class="foot">OAuth 2.1 · PKCE S256 · Persistent Linking · 不开放任意 Shell</p>
+<p class="foot">OAuth 2.1 · PKCE S256 · Persistent Linking</p>
 </div></body></html>`))
 
 type scopeOption struct {
@@ -334,6 +342,26 @@ var scopeLabels = map[string]string{
 	"tasks:run":      "运行预注册构建检查",
 	"files:upload":   "创建文件上传链接",
 	"files:download": "创建下载与预览链接",
+}
+
+func buildScopeGroups() ([]scopeOption, []scopeOption) {
+	def := make(map[string]bool)
+	for _, s := range DefaultReadOnlyScopes {
+		def[s] = true
+	}
+	var readOpts, writeOpts []scopeOption
+	for _, s := range AllScopes {
+		opt := scopeOption{Name: s, Label: scopeLabels[s], Checked: def[s]}
+		if opt.Label == "" {
+			opt.Label = s
+		}
+		if def[s] {
+			readOpts = append(readOpts, opt)
+		} else {
+			writeOpts = append(writeOpts, opt)
+		}
+	}
+	return readOpts, writeOpts
 }
 
 func (g *Gateway) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
@@ -362,22 +390,7 @@ func (g *Gateway) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	def := make(map[string]bool)
-	for _, s := range DefaultReadOnlyScopes {
-		def[s] = true
-	}
-	var readOpts, writeOpts []scopeOption
-	for _, s := range AllScopes {
-		opt := scopeOption{Name: s, Label: scopeLabels[s], Checked: def[s]}
-		if opt.Label == "" {
-			opt.Label = s
-		}
-		if def[s] {
-			readOpts = append(readOpts, opt)
-		} else {
-			writeOpts = append(writeOpts, opt)
-		}
-	}
+	readOpts, writeOpts := buildScopeGroups()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Frame-Options", "DENY")
 	_ = authorizeTmpl.Execute(w, map[string]any{
@@ -423,6 +436,18 @@ func (g *Gateway) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if r.FormValue("decision") == "deny" {
+		u, _ := url.Parse(redirectURI)
+		q := u.Query()
+		q.Set("error", "access_denied")
+		if state != "" {
+			q.Set("state", state)
+		}
+		u.RawQuery = q.Encode()
+		http.Redirect(w, r, u.String(), http.StatusFound)
+		return
+	}
+
 	userID, ok := g.backend.AuthenticateUser(cred)
 	if !ok {
 		g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
@@ -432,7 +457,21 @@ func (g *Gateway) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 			Result:    "denied",
 			ErrorCode: "bad_credential",
 		})
-		http.Error(w, "认证失败：令牌或密码无效", http.StatusUnauthorized)
+		readOpts, writeOpts := buildScopeGroups()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = authorizeTmpl.Execute(w, map[string]any{
+			"ClientName":          client.ClientName,
+			"ClientID":            client.ClientID,
+			"RedirectURI":         redirectURI,
+			"State":               state,
+			"CodeChallenge":       challenge,
+			"CodeChallengeMethod": method,
+			"ReadScopes":          readOpts,
+			"WriteScopes":         writeOpts,
+			"Error":               "认证失败：管理员令牌或运维密码无效，请重新输入。",
+		})
 		return
 	}
 
