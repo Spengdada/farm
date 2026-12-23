@@ -240,3 +240,48 @@ func TestRunCheckAllowlistAndUnknownOp(t *testing.T) {
 		t.Fatalf("expected unsupported_op, got %+v", uo)
 	}
 }
+
+func TestRunCheckAllowAnyCommand(t *testing.T) {
+	dir := t.TempDir()
+	// 默认关闭时拒绝任意命令
+	regDenied, err := NewRegistryFromConfigs([]Config{{
+		WorkspaceID:     "ws_off",
+		RootPath:        dir,
+		Enabled:         true,
+		TasksEnabled:    true,
+		AllowAnyCommand: false,
+	}})
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	resDenied := (&Executor{Registry: regDenied, NodeID: "test"}).Execute(context.Background(), protocol.WorkspaceRequest{
+		RequestID:   "ac1",
+		Operation:   protocol.WsRunCheck,
+		WorkspaceID: "ws_off",
+		Args:        json.RawMessage(`{"command":"echo hi"}`),
+	})
+	if resDenied.OK || resDenied.ErrorCode != "arbitrary_command_denied" {
+		t.Fatalf("expected arbitrary_command_denied, got %+v", resDenied)
+	}
+
+	// 开启后允许执行任意命令
+	regAllowed, err := NewRegistryFromConfigs([]Config{{
+		WorkspaceID:     "ws_on",
+		RootPath:        dir,
+		Enabled:         true,
+		TasksEnabled:    true,
+		AllowAnyCommand: true,
+	}})
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	resAllowed := (&Executor{Registry: regAllowed, NodeID: "test"}).Execute(context.Background(), protocol.WorkspaceRequest{
+		RequestID:   "ac2",
+		Operation:   protocol.WsRunCheck,
+		WorkspaceID: "ws_on",
+		Args:        json.RawMessage(`{"command":"echo hello-any-cmd"}`),
+	})
+	if !resAllowed.OK || !strings.Contains(string(resAllowed.Data), "hello-any-cmd") {
+		t.Fatalf("expected arbitrary command output, got %+v", resAllowed)
+	}
+}

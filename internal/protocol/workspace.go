@@ -50,6 +50,7 @@ type WorkspaceSummary struct {
 	WriteEnabled      bool     `json:"write_enabled"`
 	GitEnabled        bool     `json:"git_enabled"`
 	TasksEnabled      bool     `json:"tasks_enabled"`
+	AllowAnyCommand   bool     `json:"allow_any_command,omitempty"`
 	Tasks             []string `json:"tasks,omitempty"`
 	MaxFileSize       int64    `json:"max_file_size,omitempty"`
 	AllowedExtensions []string `json:"allowed_extensions,omitempty"`

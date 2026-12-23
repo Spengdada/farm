@@ -53,6 +53,7 @@ type Config struct {
 	WriteEnabled      bool               `yaml:"write_enabled" json:"write_enabled"`
 	GitEnabled        bool               `yaml:"git_enabled" json:"git_enabled"`
 	TasksEnabled      bool               `yaml:"tasks_enabled" json:"tasks_enabled"`
+	AllowAnyCommand   bool               `yaml:"allow_any_command,omitempty" json:"allow_any_command,omitempty"`
 	MaxFileSize       int64              `yaml:"max_file_size,omitempty" json:"max_file_size,omitempty"`
 	AllowedExtensions []string           `yaml:"allowed_extensions,omitempty" json:"allowed_extensions,omitempty"`
 	DeniedPaths       []string           `yaml:"denied_paths,omitempty" json:"denied_paths,omitempty"`
@@ -224,6 +225,7 @@ func (r *Registry) Summaries(nodeID string) []protocol.WorkspaceSummary {
 			WriteEnabled:      c.WriteEnabled,
 			GitEnabled:        c.GitEnabled,
 			TasksEnabled:      c.TasksEnabled,
+			AllowAnyCommand:   c.AllowAnyCommand,
 			Tasks:             taskNames,
 			MaxFileSize:       c.MaxFileSize,
 			AllowedExtensions: append([]string(nil), c.AllowedExtensions...),

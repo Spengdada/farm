@@ -180,12 +180,14 @@ func (g *Gateway) allToolDefs() []toolDef {
 		},
 		{
 			Name:        "farm_run_check",
-			Description: "执行管理员预注册的构建/测试/检查任务名（如 build/test/lint/typecheck），禁止任意 Shell 命令",
+			Description: "执行预注册的构建/测试/检查任务（task）；当目标工作区开启 allow_any_command 时也可传入 command 执行任意命令",
 			InputSchema: objSchema(map[string]any{
 				"node_id":      strProp("目标节点 ID"),
 				"workspace_id": strProp("已登记工作区 ID"),
-				"task":         strProp("预注册任务名称"),
-			}, "node_id", "workspace_id", "task"),
+				"task":         strProp("预注册任务名称（与 command 二选一）"),
+				"command":      strProp("任意 shell 命令（仅工作区开启「允许任意命令」时可用）"),
+				"work_subdir":  strProp("可选：工作区内相对子目录（仅 command 模式生效）"),
+			}, "node_id", "workspace_id"),
 			Annotations: buildCheckAnno(),
 		},
 		{
@@ -416,8 +418,9 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 				"read_enabled":  ws.ReadEnabled,
 				"write_enabled": ws.WriteEnabled,
 				"git_enabled":   ws.GitEnabled,
-				"tasks_enabled": ws.TasksEnabled,
-				"tasks":         ws.Tasks,
+				"tasks_enabled":     ws.TasksEnabled,
+				"allow_any_command": ws.AllowAnyCommand,
+				"tasks":             ws.Tasks,
 			}
 			if g.opt.ShowWorkspacePath {
 				item["path"] = ws.RootPath

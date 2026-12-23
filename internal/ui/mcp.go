@@ -240,8 +240,9 @@ func (s *server) handleMCPLocalWorkspaceSave(w http.ResponseWriter, r *http.Requ
 		Enabled      *bool  `json:"enabled"`
 		ReadEnabled  *bool  `json:"read_enabled"`
 		WriteEnabled bool   `json:"write_enabled"`
-		GitEnabled   bool   `json:"git_enabled"`
-		TasksEnabled bool   `json:"tasks_enabled"`
+		GitEnabled      bool   `json:"git_enabled"`
+		TasksEnabled    bool   `json:"tasks_enabled"`
+		AllowAnyCommand bool   `json:"allow_any_command"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "参数解析失败")
@@ -281,14 +282,15 @@ func (s *server) handleMCPLocalWorkspaceSave(w http.ResponseWriter, r *http.Requ
 		name = id
 	}
 	cfg := workspace.Config{
-		WorkspaceID:  id,
-		Name:         name,
-		RootPath:     abs,
-		Enabled:      enabled,
-		ReadEnabled:  readEnabled,
-		WriteEnabled: in.WriteEnabled,
-		GitEnabled:   in.GitEnabled,
-		TasksEnabled: in.TasksEnabled,
+		WorkspaceID:     id,
+		Name:            name,
+		RootPath:        abs,
+		Enabled:         enabled,
+		ReadEnabled:     readEnabled,
+		WriteEnabled:    in.WriteEnabled,
+		GitEnabled:      in.GitEnabled,
+		TasksEnabled:    in.TasksEnabled,
+		AllowAnyCommand: in.AllowAnyCommand,
 	}
 	path := localWorkspacesPath(s.cfgPath)
 	list, err := readLocalWorkspaces(path)
@@ -299,6 +301,11 @@ func (s *server) handleMCPLocalWorkspaceSave(w http.ResponseWriter, r *http.Requ
 	replaced := false
 	for i := range list {
 		if list[i].WorkspaceID == id {
+			cfg.Tasks = list[i].Tasks
+			cfg.MaxFileSize = list[i].MaxFileSize
+			cfg.AllowedExtensions = list[i].AllowedExtensions
+			cfg.DeniedPaths = list[i].DeniedPaths
+			cfg.NodeID = list[i].NodeID
 			list[i] = cfg
 			replaced = true
 			break

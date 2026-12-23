@@ -3251,6 +3251,7 @@ function bindMCP() {
     const write_enabled = !!document.getElementById('mcp-ws-write')?.checked;
     const git_enabled = !!document.getElementById('mcp-ws-git')?.checked;
     const tasks_enabled = !!document.getElementById('mcp-ws-tasks')?.checked;
+    const allow_any_command = !!document.getElementById('mcp-ws-any-cmd')?.checked;
     if (!workspace_id || !root_path) {
       toast('请填写工作区 ID 和目录路径');
       return;
@@ -3258,7 +3259,7 @@ function bindMCP() {
     try {
       const res = await api('POST', '/api/mcp/local-workspaces', {
         workspace_id, name: workspace_id, root_path, enabled: true,
-        read_enabled, write_enabled, git_enabled, tasks_enabled,
+        read_enabled, write_enabled, git_enabled, tasks_enabled, allow_any_command,
       });
       mcpState.localWS = res?.workspaces || [];
       mcpState.localWSPath = res?.path || mcpState.localWSPath;
@@ -3570,6 +3571,7 @@ function renderMCPLocalWorkspaces() {
       ws.write_enabled ? '<span class="badge warn">可写</span>' : '',
       ws.git_enabled ? '<span class="badge info">Git</span>' : '',
       ws.tasks_enabled ? '<span class="badge info">任务</span>' : '',
+      ws.allow_any_command ? '<span class="badge warn">任意命令</span>' : '',
     ].filter(Boolean).join('');
     return `<div class="mcp-ws-item">
       <div>
@@ -3595,6 +3597,7 @@ function renderMCPLocalWorkspaces() {
       setChk('mcp-ws-write', ws.write_enabled);
       setChk('mcp-ws-git', ws.git_enabled);
       setChk('mcp-ws-tasks', ws.tasks_enabled);
+      setChk('mcp-ws-any-cmd', ws.allow_any_command);
       const editor = document.querySelector('.mcp-ws-editor');
       if (editor?.scrollIntoView) editor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       const rootEl = document.getElementById('mcp-ws-root');

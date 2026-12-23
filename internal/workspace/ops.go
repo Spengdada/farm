@@ -804,11 +804,13 @@ func atomicWriteFile(ws *Config, target string, data []byte, perm os.FileMode) e
 }
 
 // ---------------------------------------------------------------------------
-// RUN_CHECK (预注册任务，禁止任意 Shell 字符串)
+// RUN_CHECK (预注册任务；开启 allow_any_command 后允许执行任意命令)
 // ---------------------------------------------------------------------------
 
 type RunCheckArgs struct {
-	Task string `json:"task"`
+	Task       string `json:"task"`
+	Command    string `json:"command,omitempty"`
+	WorkSubDir string `json:"work_subdir,omitempty"`
 }
 
 func (e *Executor) runCheck(ctx context.Context, ws *Config, req protocol.WorkspaceRequest) protocol.WorkspaceResponse {
@@ -817,35 +819,58 @@ func (e *Executor) runCheck(ctx context.Context, ws *Config, req protocol.Worksp
 		return errResp(req.RequestID, "invalid_args", "参数解析失败")
 	}
 	taskName := strings.TrimSpace(args.Task)
-	if taskName == "" {
-		return errResp(req.RequestID, "invalid_args", "task 名称不能为空")
-	}
-	td, ok := ws.Tasks[taskName]
-	if !ok {
-		return errResp(req.RequestID, "unknown_task", fmt.Sprintf("未注册的检查任务 %q", taskName))
-	}
-	if strings.TrimSpace(td.Command) == "" {
-		return errResp(req.RequestID, "invalid_task", "任务配置缺少可执行程序")
+	rawCmd := strings.TrimSpace(args.Command)
+	if taskName == "" && rawCmd == "" {
+		return errResp(req.RequestID, "invalid_args", "task 或 command 至少填写一项")
 	}
 
+	var cmd *exec.Cmd
 	workDir := ws.RootPath
-	if td.WorkSubDir != "" {
-		wd, _, err := ws.ResolvePath(td.WorkSubDir, false)
-		if err != nil {
-			return errResp(req.RequestID, "invalid_task", err.Error())
+	timeoutSec := 180
+	label := taskName
+
+	if taskName != "" {
+		td, ok := ws.Tasks[taskName]
+		if !ok {
+			return errResp(req.RequestID, "unknown_task", fmt.Sprintf("未注册的检查任务 %q", taskName))
 		}
-		workDir = wd
+		if strings.TrimSpace(td.Command) == "" {
+			return errResp(req.RequestID, "invalid_task", "任务配置缺少可执行程序")
+		}
+		if td.WorkSubDir != "" {
+			wd, _, err := ws.ResolvePath(td.WorkSubDir, false)
+			if err != nil {
+				return errResp(req.RequestID, "invalid_task", err.Error())
+			}
+			workDir = wd
+		}
+		if td.TimeoutSec > 0 {
+			timeoutSec = td.TimeoutSec
+		}
+	} else {
+		if !ws.AllowAnyCommand {
+			return errResp(req.RequestID, "arbitrary_command_denied", "该工作区未开启「允许任意命令」，请使用预注册任务或在 MCP 设置中开启")
+		}
+		if strings.TrimSpace(args.WorkSubDir) != "" {
+			wd, _, err := ws.ResolvePath(args.WorkSubDir, false)
+			if err != nil {
+				return errResp(req.RequestID, "invalid_args", err.Error())
+			}
+			workDir = wd
+		}
+		label = "command"
 	}
 
-	timeoutSec := td.TimeoutSec
-	if timeoutSec <= 0 {
-		timeoutSec = 180
-	}
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	// 直接 exec 可执行文件 + 固定参数列表，绝不经 shell 解释。
-	cmd := exec.CommandContext(tctx, td.Command, td.Args...)
+	if taskName != "" {
+		td := ws.Tasks[taskName]
+		// 预注册任务直接 exec 可执行文件 + 固定参数列表，不经 shell 解释。
+		cmd = exec.CommandContext(tctx, td.Command, td.Args...)
+	} else {
+		cmd = shellCommand(tctx, rawCmd)
+	}
 	cmd.Dir = workDir
 	hideWindow(cmd)
 
@@ -878,7 +903,7 @@ func (e *Executor) runCheck(ctx context.Context, ws *Config, req protocol.Worksp
 
 	return okResp(req.RequestID, map[string]any{
 		"workspace_id": ws.WorkspaceID,
-		"task":         taskName,
+		"task":         label,
 		"status":       status,
 		"exit_code":    exitCode,
 		"duration_ms":  durationMS,
