@@ -1,0 +1,455 @@
+// Package mcpserver 实现部署在 Farm Hub 内的公网 MCP Gateway：
+//   - Streamable HTTP (/mcp)
+//   - OAuth 2.1 + PKCE S256 + DCR
+//   - 受控多节点/工作区工具路由（不开放任意 Shell）
+//   - Transfer Gateway（短效下载/上传/隔离预览链接，4G 计费节点保护）
+//
+// 所有状态持久化复用 Farm 现有 SQLite WAL（internal/storage），不引入外部依赖。
+package mcpserver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/spengdada/farm/internal/protocol"
+	"github.com/spengdada/farm/internal/storage"
+)
+
+const (
+	// MCPProtoVersion 是当前支持的 MCP 协议版本。
+	MCPProtoVersion = "2025-06-18"
+	ServerName      = "farm-mcp-gateway"
+	ServerVersion   = "1.0.3"
+)
+
+// AllScopes 是本网关定义的全部 OAuth Scope。
+var AllScopes = []string{
+	"nodes:read",
+	"workspace:read",
+	"files:read",
+	"files:search",
+	"git:read",
+	"files:write",
+	"git:write",
+	"tasks:run",
+	"files:upload",
+	"files:download",
+}
+
+// DefaultReadOnlyScopes 是未显式申请写权限时的默认只读权限集合。
+var DefaultReadOnlyScopes = []string{
+	"nodes:read",
+	"workspace:read",
+	"files:read",
+	"files:search",
+	"git:read",
+}
+
+// Options 配置 MCP Gateway。
+type Options struct {
+	Listen              string   // 例如 127.0.0.1:18080
+	PublicURL           string   // 例如 https://mcp.example.com
+	PreviewOrigin       string   // 可选隔离预览域名，例如 https://preview.example.com
+	AllowedHosts        []string // 禁止将任意 Host 当作可信域名
+	AllowedOrigins      []string // CORS 白名单
+	AccessTokenTTL      time.Duration
+	RefreshTokenTTL     time.Duration
+	AuthCodeTTL         time.Duration
+	FileLinkTTL         time.Duration
+	MaxCallsPerMin      int
+	MaxConcurrent       int
+	MaxUploadBytes      int64
+	MeteredDailyBytes   int64
+	MeteredMonthlyBytes int64
+	ShowWorkspacePath   bool
+	TempDir             string
+}
+
+func (o *Options) withDefaults() Options {
+	cp := *o
+	if cp.Listen == "" {
+		cp.Listen = "127.0.0.1:18080"
+	}
+	cp.PublicURL = strings.TrimRight(strings.TrimSpace(cp.PublicURL), "/")
+	cp.PreviewOrigin = strings.TrimRight(strings.TrimSpace(cp.PreviewOrigin), "/")
+	if cp.AccessTokenTTL <= 0 {
+		cp.AccessTokenTTL = time.Hour
+	}
+	if cp.RefreshTokenTTL <= 0 {
+		cp.RefreshTokenTTL = 30 * 24 * time.Hour
+	}
+	if cp.AuthCodeTTL <= 0 {
+		cp.AuthCodeTTL = 5 * time.Minute
+	}
+	if cp.FileLinkTTL <= 0 {
+		cp.FileLinkTTL = 10 * time.Minute
+	}
+	if cp.MaxCallsPerMin <= 0 {
+		cp.MaxCallsPerMin = 120
+	}
+	if cp.MaxConcurrent <= 0 {
+		cp.MaxConcurrent = 8
+	}
+	if cp.MaxUploadBytes <= 0 {
+		cp.MaxUploadBytes = 50 << 20 // 50 MiB
+	}
+	if cp.MeteredDailyBytes <= 0 {
+		cp.MeteredDailyBytes = 200 << 20 // 200 MiB
+	}
+	if cp.MeteredMonthlyBytes <= 0 {
+		cp.MeteredMonthlyBytes = 2 << 30 // 2 GiB
+	}
+	return cp
+}
+
+// Backend 由 Hub 实现，提供节点列表、鉴权校验、工作区请求路由与任务查询。
+type Backend interface {
+	ListNodes(ctx context.Context) ([]protocol.NodeView, error)
+	IsMeteredNode(nodeID string) bool
+	AuthenticateUser(credential string) (userID string, ok bool)
+	WorkspaceCall(ctx context.Context, nodeID string, req protocol.WorkspaceRequest) (protocol.WorkspaceResponse, error)
+	GetJob(ctx context.Context, jobID string) (*protocol.JobView, error)
+	GetWorkspaceSummaries(nodeID string) []protocol.WorkspaceSummary
+}
+
+// Gateway 是公网 MCP Gateway 实例。
+type Gateway struct {
+	opt     Options
+	store   *storage.Store
+	backend Backend
+	log     *slog.Logger
+
+	mu       sync.Mutex
+	sessions map[string]time.Time
+	rates    map[string]*clientRate
+	httpSrv  *http.Server
+}
+
+type clientRate struct {
+	windowStart time.Time
+	count       int
+	inFlight    int
+}
+
+// New 创建 MCP Gateway。
+func New(opt Options, store *storage.Store, backend Backend, log *slog.Logger) *Gateway {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Gateway{
+		opt:      opt.withDefaults(),
+		store:    store,
+		backend:  backend,
+		log:      log,
+		sessions: make(map[string]time.Time),
+		rates:    make(map[string]*clientRate),
+	}
+}
+
+// Handler 返回完整 HTTP 路由。
+func (g *Gateway) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// OAuth 2.1 + PKCE + DCR 元数据与端点
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", g.handleProtectedResourceMeta)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", g.handleProtectedResourceMeta)
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", g.handleAuthServerMeta)
+	mux.HandleFunc("POST /oauth/register", g.handleOAuthRegister)
+	mux.HandleFunc("GET /oauth/authorize", g.handleOAuthAuthorizeGet)
+	mux.HandleFunc("POST /oauth/authorize", g.handleOAuthAuthorizePost)
+	mux.HandleFunc("POST /oauth/token", g.handleOAuthToken)
+	mux.HandleFunc("POST /oauth/revoke", g.handleOAuthRevoke)
+
+	// MCP Streamable HTTP 端点
+	mux.HandleFunc("POST /mcp", g.handleMCPPost)
+	mux.HandleFunc("GET /mcp", g.handleMCPGet)
+	mux.HandleFunc("DELETE /mcp", g.handleMCPDelete)
+	mux.HandleFunc("OPTIONS /mcp", g.handleCORSOptions)
+
+	// Transfer Gateway 短效文件传输与隔离预览端点
+	mux.HandleFunc("GET /dl/{token}", g.handleDownload)
+	mux.HandleFunc("HEAD /dl/{token}", g.handleDownload)
+	mux.HandleFunc("PUT /ul/{token}", g.handleUpload)
+	mux.HandleFunc("POST /ul/{token}", g.handleUpload)
+	mux.HandleFunc("GET /pv/{token}", g.handlePreview)
+
+	// 健康检查
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": ServerName, "version": ServerVersion})
+	})
+
+	return g.hostAndCORSMiddleware(mux)
+}
+
+// Run 启动本地监听（由 Nginx 终止 TLS 并反代过来）并在 ctx 取消时优雅关闭。
+func (g *Gateway) Run(ctx context.Context) error {
+	ln, err := net.Listen("tcp", g.opt.Listen)
+	if err != nil {
+		return fmt.Errorf("mcpserver: listen %s: %w", g.opt.Listen, err)
+	}
+	g.httpSrv = &http.Server{
+		Handler:           g.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	g.log.Info("MCP Gateway 已启动", "listen", g.opt.Listen, "public_url", g.opt.PublicURL)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- g.httpSrv.Serve(ln)
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = g.httpSrv.Shutdown(shutdownCtx)
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func (g *Gateway) hostAndCORSMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Host 校验：防止 Host 头注入攻击（如果配置了 AllowedHosts）。
+		if len(g.opt.AllowedHosts) > 0 && r.URL.Path != "/healthz" {
+			host := strings.ToLower(r.Host)
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			ok := false
+			for _, ah := range g.opt.AllowedHosts {
+				if strings.ToLower(strings.TrimSpace(ah)) == host {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				http.Error(w, "invalid host", http.StatusMisdirectedRequest)
+				return
+			}
+		}
+
+		// CORS 白名单控制
+		origin := r.Header.Get("Origin")
+		if origin != "" && g.isAllowedOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version")
+			w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *Gateway) isAllowedOrigin(origin string) bool {
+	if len(g.opt.AllowedOrigins) == 0 {
+		return false
+	}
+	for _, ao := range g.opt.AllowedOrigins {
+		if ao == "*" || strings.EqualFold(ao, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) handleCORSOptions(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (g *Gateway) baseURL(r *http.Request) string {
+	if g.opt.PublicURL != "" {
+		return g.opt.PublicURL
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func (g *Gateway) checkRate(clientID string) (release func(), ok bool) {
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cr, exists := g.rates[clientID]
+	if !exists {
+		cr = &clientRate{windowStart: now}
+		g.rates[clientID] = cr
+	}
+	if now.Sub(cr.windowStart) >= time.Minute {
+		cr.windowStart = now
+		cr.count = 0
+	}
+	if cr.count >= g.opt.MaxCallsPerMin || cr.inFlight >= g.opt.MaxConcurrent {
+		return nil, false
+	}
+	cr.count++
+	cr.inFlight++
+	return func() {
+		g.mu.Lock()
+		cr.inFlight--
+		g.mu.Unlock()
+	}, true
+}
+
+// ---------------------------------------------------------------------------
+// MCP Streamable HTTP
+// ---------------------------------------------------------------------------
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
+	auth, err := g.authenticateBearer(r)
+	if err != nil {
+		metaURL := g.baseURL(r) + "/.well-known/oauth-protected-resource"
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s"`, metaURL))
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "error_description": err.Error()})
+		return
+	}
+
+	release, ok := g.checkRate(auth.ClientID)
+	if !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+	defer release()
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "读取请求体失败"}})
+		return
+	}
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "JSON 解析失败"}})
+		return
+	}
+
+	// Notification (无 ID) 返回 202 Accepted
+	if len(req.ID) == 0 || string(req.ID) == "null" {
+		if strings.HasPrefix(req.Method, "notifications/") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
+
+	sessionID := r.Header.Get("Mcp-Session-Id")
+	if req.Method == "initialize" {
+		sessionID = newRandomToken(16)
+		g.mu.Lock()
+		g.sessions[sessionID] = time.Now()
+		g.mu.Unlock()
+		w.Header().Set("Mcp-Session-Id", sessionID)
+		result := map[string]any{
+			"protocolVersion": MCPProtoVersion,
+			"capabilities": map[string]any{
+				"tools": map[string]any{"listChanged": false},
+			},
+			"serverInfo": map[string]any{
+				"name":    ServerName,
+				"version": ServerVersion,
+			},
+			"instructions": "Farm 公网 MCP Gateway：请先调用 farm_list_nodes 和 farm_list_workspaces 确定目标设备与项目工作区。所有文件操作限定在已登记工作区内，不开放任意 Shell。",
+		}
+		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
+		return
+	}
+
+	if sessionID != "" {
+		w.Header().Set("Mcp-Session-Id", sessionID)
+	}
+
+	switch req.Method {
+	case "ping":
+		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
+	case "tools/list":
+		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": g.listTools(auth)}})
+	case "tools/call":
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "参数解析失败"}})
+			return
+		}
+		res := g.callTool(r.Context(), r, auth, params.Name, params.Arguments)
+		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+	default:
+		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "未知方法: " + req.Method}})
+	}
+}
+
+func (g *Gateway) handleMCPGet(w http.ResponseWriter, r *http.Request) {
+	if _, err := g.authenticateBearer(r); err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	// Streamable HTTP：当前无需服务端主动推送事件，返回 405 表示客户端应使用 POST。
+	w.WriteHeader(http.StatusMethodNotAllowed)
+}
+
+func (g *Gateway) handleMCPDelete(w http.ResponseWriter, r *http.Request) {
+	if _, err := g.authenticateBearer(r); err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	sid := r.Header.Get("Mcp-Session-Id")
+	if sid != "" {
+		g.mu.Lock()
+		delete(g.sessions, sid)
+		g.mu.Unlock()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func newRandomToken(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}

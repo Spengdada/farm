@@ -36,6 +36,11 @@ const (
 
 	// hub -> agent：结果已入库，可以删本地 pending 文件。
 	TypeAck MsgType = "ack"
+
+	// 双向：结构化工作区请求与响应（MCP Gateway → Hub → Worker）。
+	// 不走 shell，不传任意磁盘路径，由 Worker 二次校验。
+	TypeWorkspaceReq  MsgType = "workspace_req"
+	TypeWorkspaceResp MsgType = "workspace_resp"
 )
 
 // Ack 告诉 agent 某条结果已被 hub 落库。
@@ -128,6 +133,8 @@ const (
 	// CapDirect 是结构化直连文件传输能力：路径作为独立字段下发，由 agent 在本机
 	// 做路径终审并用 Go HTTP 客户端直传，不经过任何 shell 命令拼接。
 	CapDirect = "direct.v1"
+	// CapWorkspace 是结构化工作区操作能力（供公网 MCP Gateway 路由）。
+	CapWorkspace = "workspace.v1"
 )
 
 // BaselineCaps 是 0.1.2 及更早 agent 隐含具备的能力。
@@ -213,6 +220,8 @@ type Hello struct {
 	Pending int `json:"pending"`
 	// Running 是当前仍在执行的 job_id 列表，用于断线重连后的对账。
 	Running []string `json:"running,omitempty"`
+	// Workspaces 是 Worker 本地登记并启用的工作区摘要（不含敏感凭证）。
+	Workspaces []WorkspaceSummary `json:"workspaces,omitempty"`
 	// Version 是 agent 二进制版本，方便灰度排查。
 	Version string `json:"version"`
 	// ProtocolVersion 是线协议版本。0 表示 0.1.2 及更早的 agent。

@@ -29,6 +29,7 @@ import (
 	"github.com/shirou/gopsutil/v4/mem"
 
 	"github.com/spengdada/farm/internal/protocol"
+	"github.com/spengdada/farm/internal/workspace"
 )
 
 // Options 是 agent 的全部外部输入，全部来自命令行或 svc 配置。
@@ -60,6 +61,7 @@ type Agent struct {
 	seq     atomic.Int64
 	running sync.Map // jobID -> *runHandle
 	conn    atomic.Pointer[connState]
+	wsExec  *workspace.Executor
 }
 
 type connState struct {
@@ -112,7 +114,13 @@ func New(opt Options, log *slog.Logger) (*Agent, error) {
 		}
 	}
 	specs := collectSpecs()
-	return &Agent{opt: opt, log: log, specs: specs}, nil
+	wsReg := workspace.NewRegistry(filepath.Join(opt.WorkDir, "workspaces.yaml"))
+	return &Agent{
+		opt:    opt,
+		log:    log,
+		specs:  specs,
+		wsExec: &workspace.Executor{Registry: wsReg, NodeID: opt.NodeID},
+	}, nil
 }
 
 // splitList 把「逗号串 + 列表」揉成去重的有序表，空白与空项丢掉。
@@ -368,6 +376,7 @@ func (a *Agent) session(ctx context.Context, hub string) (connected bool, err er
 		Version:         a.opt.Version,
 		ProtocolVersion: agentProtocolVersion,
 		Capabilities:    agentCaps(),
+		Workspaces:      a.workspaceSummaries(),
 	}
 	env, err := protocol.NewEnvelope(protocol.TypeHello, hello)
 	if err != nil {
@@ -455,6 +464,13 @@ func (a *Agent) onMessage(ctx context.Context, e *protocol.Envelope) {
 			return
 		}
 		a.onFileChunk(fc)
+	case protocol.TypeWorkspaceReq:
+		var req protocol.WorkspaceRequest
+		if err := e.Decode(&req); err != nil {
+			a.log.Warn("工作区请求解析失败", "err", err)
+			return
+		}
+		go a.handleWorkspaceReq(ctx, req)
 	default:
 		// 未知类型忽略，保持前向兼容。
 	}
@@ -657,7 +673,28 @@ const agentProtocolVersion = 2
 
 // agentCaps 是本版本具备的能力，hub 派发前会对照。
 func agentCaps() []string {
-	return []string{protocol.CapShell, protocol.CapFS, protocol.CapCancel, protocol.CapCwd, protocol.CapDirect}
+	return []string{protocol.CapShell, protocol.CapFS, protocol.CapCancel, protocol.CapCwd, protocol.CapDirect, protocol.CapWorkspace}
+}
+
+func (a *Agent) workspaceSummaries() []protocol.WorkspaceSummary {
+	if a.wsExec == nil || a.wsExec.Registry == nil {
+		return nil
+	}
+	return a.wsExec.Registry.Summaries(a.opt.NodeID)
+}
+
+func (a *Agent) handleWorkspaceReq(ctx context.Context, req protocol.WorkspaceRequest) {
+	if a.wsExec == nil {
+		a.send(protocol.TypeWorkspaceResp, protocol.WorkspaceResponse{
+			RequestID: req.RequestID,
+			OK:        false,
+			ErrorCode: "unsupported",
+			Error:     "agent 未启用工作区模块",
+		})
+		return
+	}
+	resp := a.wsExec.Execute(ctx, req)
+	a.send(protocol.TypeWorkspaceResp, resp)
 }
 
 func (a *Agent) pendingChunkSweeper(ctx context.Context) {

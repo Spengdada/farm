@@ -508,6 +508,113 @@
             <p class="readonly-hint">忘记密码：在服务器终端运行 <code>farm ui password</code> 查看，或 <code>farm ui password --set 新密码</code> 重置。</p>
           </section>
 
+          <section class="card mcp-card" id="mcp-card">
+            <div class="card-head">
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-hub"/></svg></span>
+              <div class="card-heading">
+                <h2>MCP 接入</h2>
+                <p>公网 Streamable HTTP + OAuth 2.1 + PKCE，让 Gemini 等外部 AI 安全访问授权工作区。</p>
+              </div>
+              <span class="badge mute" id="mcp-badge">读取中</span>
+            </div>
+
+            <div class="mcp-toolbar">
+              <div class="seg" id="mcp-tabs" role="tablist" aria-label="MCP 管理分页">
+                <button type="button" role="tab" data-mcp-tab="overview" aria-selected="true">总览</button>
+                <button type="button" role="tab" data-mcp-tab="clients" aria-selected="false">客户端</button>
+                <button type="button" role="tab" data-mcp-tab="workspaces" aria-selected="false">工作区</button>
+                <button type="button" role="tab" data-mcp-tab="audit" aria-selected="false">审计</button>
+              </div>
+              <button class="btn sm" id="mcp-refresh" type="button">
+                <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>刷新
+              </button>
+            </div>
+
+            <!-- 总览 -->
+            <div class="mcp-pane" data-mcp-pane="overview">
+              <div class="mcp-kpis">
+                <div class="mcp-kpi">
+                  <span class="mcp-kpi-label">网关状态</span>
+                  <strong class="mcp-kpi-val" id="mcp-kpi-state">—</strong>
+                </div>
+                <div class="mcp-kpi">
+                  <span class="mcp-kpi-label">已登记客户端</span>
+                  <strong class="mcp-kpi-val" id="mcp-kpi-total">0</strong>
+                </div>
+                <div class="mcp-kpi">
+                  <span class="mcp-kpi-label">活跃客户端</span>
+                  <strong class="mcp-kpi-val" id="mcp-kpi-active">0</strong>
+                </div>
+                <div class="mcp-kpi">
+                  <span class="mcp-kpi-label">已同步工作区</span>
+                  <strong class="mcp-kpi-val" id="mcp-kpi-ws">0</strong>
+                </div>
+              </div>
+              <dl class="stat-list mcp-stat-list">
+                <div>
+                  <dt>MCP 接入地址</dt>
+                  <dd class="mcp-url-cell"><code id="mcp-endpoint">—</code><button class="btn sm" id="mcp-copy-url" type="button" hidden>复制</button></dd>
+                </div>
+                <div><dt>本地监听地址</dt><dd><code id="mcp-listen">—</code></dd></div>
+                <div><dt>隔离预览域名</dt><dd><code id="mcp-preview">—</code></dd></div>
+              </dl>
+              <p class="hint mcp-hint" id="mcp-hint">在 Hub 的 <code>nodes.yaml</code> 中设置 <code>mcp.enabled: true</code> 后重启 Hub 即可启用。</p>
+            </div>
+
+            <!-- 客户端 -->
+            <div class="mcp-pane" data-mcp-pane="clients" hidden>
+              <div class="table-wrap mcp-table-wrap">
+                <table class="mcp-table">
+                  <thead>
+                    <tr>
+                      <th>客户端</th>
+                      <th>状态</th>
+                      <th>回调地址</th>
+                      <th>更新时间</th>
+                      <th class="mcp-col-act">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mcp-clients-body">
+                    <tr><td colspan="5" class="mcp-empty">暂无已授权客户端</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 工作区 -->
+            <div class="mcp-pane" data-mcp-pane="workspaces" hidden>
+              <div id="mcp-ws-list" class="mcp-ws-list">
+                <div class="mcp-empty">暂无已同步的工作区（在 Worker 的 <code>workspaces.yaml</code> 登记后自动上报）</div>
+              </div>
+            </div>
+
+            <!-- 审计 -->
+            <div class="mcp-pane" data-mcp-pane="audit" hidden>
+              <div class="mcp-audit-filter">
+                <input id="mcp-audit-node" type="text" placeholder="按节点 ID 筛选">
+                <input id="mcp-audit-client" type="text" placeholder="按客户端 ID 筛选">
+                <button class="btn sm" id="mcp-audit-go" type="button">查询</button>
+              </div>
+              <div class="table-wrap mcp-table-wrap">
+                <table class="mcp-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>客户端</th>
+                      <th>节点 / 工作区</th>
+                      <th>工具</th>
+                      <th>结果</th>
+                      <th>耗时</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mcp-audit-body">
+                    <tr><td colspan="6" class="mcp-empty">暂无 MCP 调用记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
           <section class="card danger-zone">
             <div class="card-head">
               <span class="card-icon danger"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg></span>

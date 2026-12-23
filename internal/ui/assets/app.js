@@ -452,7 +452,7 @@ function setView(view, opts = {}) {
     loadJobs(1);
   }
   if (view === 'audit') { fillAuditFilters(); loadAudit(true); }
-  if (view === 'settings') { renderSettings(); loadService(); }
+  if (view === 'settings') { renderSettings(); loadService(); loadMCP(); }
   if (location.hash !== '#' + view) {
     history.replaceState(null, '', location.pathname + location.search + '#' + view);
   }
@@ -2802,7 +2802,7 @@ function refreshCurrent() {
   if (state.view === 'hubs') { loadMetrics(); return loadOverview(); }
   if (state.view === 'audit') return loadAudit(true);
   if (state.view === 'jobs') return loadJobs(state.jobsPage);
-  if (state.view === 'settings') { loadService(); return loadOverview(); }
+  if (state.view === 'settings') { loadService(); loadMCP(); return loadOverview(); }
   return loadOverview();
 }
 
@@ -3211,8 +3211,214 @@ async function boot() {
   fillAuditFilters();
   fillJobFilters();
   loadMetrics();
-  if (state.view === 'settings') loadService();
+  if (state.view === 'settings') { loadService(); loadMCP(); }
   startTimer();
+}
+
+/* --------------------------------------------------------------------------
+ * 设置 -> MCP 接入管理
+ * -------------------------------------------------------------------------- */
+
+let mcpState = { tab: 'overview', status: null, clients: [], workspaces: {}, audits: [], bound: false };
+
+function bindMCP() {
+  if (mcpState.bound) return;
+  mcpState.bound = true;
+  document.querySelectorAll('#mcp-tabs [data-mcp-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.mcpTab;
+      mcpState.tab = tab;
+      document.querySelectorAll('#mcp-tabs [data-mcp-tab]').forEach(b => {
+        b.setAttribute('aria-selected', b.dataset.mcpTab === tab ? 'true' : 'false');
+      });
+      document.querySelectorAll('.mcp-pane').forEach(p => {
+        p.hidden = p.dataset.mcpPane !== tab;
+      });
+      if (tab === 'audit') loadMCPAudit();
+    });
+  });
+  const refreshBtn = document.getElementById('mcp-refresh');
+  if (refreshBtn) refreshBtn.addEventListener('click', () => loadMCP());
+  const copyBtn = document.getElementById('mcp-copy-url');
+  if (copyBtn) copyBtn.addEventListener('click', () => {
+    const ep = document.getElementById('mcp-endpoint')?.textContent || '';
+    if (!ep || ep === '—') return;
+    navigator.clipboard?.writeText(ep).then(() => toast('已复制 MCP 接入地址')).catch(() => toast('复制失败'));
+  });
+  const auditGo = document.getElementById('mcp-audit-go');
+  if (auditGo) auditGo.addEventListener('click', () => loadMCPAudit());
+}
+
+function mcpEsc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function mcpFmtTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+async function loadMCP() {
+  bindMCP();
+  const badge = document.getElementById('mcp-badge');
+  if (!badge) return;
+  try {
+    const [st, cl, ws] = await Promise.all([
+      api('GET', '/api/mcp/status'),
+      api('GET', '/api/mcp/clients'),
+      api('GET', '/api/mcp/workspaces'),
+    ]);
+    mcpState.status = st;
+    mcpState.clients = cl?.clients || [];
+    mcpState.workspaces = ws?.workspaces || {};
+    renderMCPStatus();
+    renderMCPClients();
+    renderMCPWorkspaces();
+    if (mcpState.tab === 'audit') await loadMCPAudit();
+  } catch (err) {
+    badge.className = 'badge mute';
+    badge.textContent = '未启用 / 离线';
+    const stateEl = document.getElementById('mcp-kpi-state');
+    if (stateEl) stateEl.textContent = '未连接';
+  }
+}
+
+function renderMCPStatus() {
+  const st = mcpState.status || {};
+  const enabled = !!st.enabled;
+  const badge = document.getElementById('mcp-badge');
+  if (badge) {
+    badge.className = enabled ? 'badge ok' : 'badge mute';
+    badge.textContent = enabled ? '已启用' : '未启用';
+  }
+  const wsTotal = Object.values(mcpState.workspaces || {}).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+  const el = id => document.getElementById(id);
+  if (el('mcp-kpi-state')) el('mcp-kpi-state').textContent = enabled ? '运行中' : '未启用';
+  if (el('mcp-kpi-total')) el('mcp-kpi-total').textContent = String(st.total_clients ?? 0);
+  if (el('mcp-kpi-active')) el('mcp-kpi-active').textContent = String(st.active_clients ?? 0);
+  if (el('mcp-kpi-ws')) el('mcp-kpi-ws').textContent = String(wsTotal);
+
+  const endpoint = st.public_url ? String(st.public_url).replace(/\/$/, '') + '/mcp' : '';
+  if (el('mcp-endpoint')) el('mcp-endpoint').textContent = endpoint || '未配置 public_url';
+  if (el('mcp-copy-url')) el('mcp-copy-url').hidden = !endpoint;
+  if (el('mcp-listen')) el('mcp-listen').textContent = st.listen || '127.0.0.1:18080';
+  if (el('mcp-preview')) el('mcp-preview').textContent = st.preview_origin || '同源沙箱隔离';
+  if (el('mcp-hint')) el('mcp-hint').hidden = enabled;
+}
+
+function renderMCPClients() {
+  const body = document.getElementById('mcp-clients-body');
+  if (!body) return;
+  const list = mcpState.clients || [];
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="5" class="mcp-empty">暂无已授权客户端</td></tr>';
+    return;
+  }
+  body.innerHTML = list.map(c => {
+    const uris = Array.isArray(c.redirect_uris) ? c.redirect_uris.join(', ') : '—';
+    const badge = c.disabled ? '<span class="badge err">已禁用</span>' : '<span class="badge ok">正常</span>';
+    const toggleLabel = c.disabled ? '启用' : '禁用';
+    return `<tr>
+      <td><div><b>${mcpEsc(c.client_name || 'MCP Client')}</b></div><div class="mcp-sub">${mcpEsc(c.client_id)}</div></td>
+      <td>${badge}</td>
+      <td title="${mcpEsc(uris)}">${mcpEsc(uris.length > 42 ? uris.slice(0, 42) + '…' : uris)}</td>
+      <td>${mcpEsc(mcpFmtTime(c.updated_at))}</td>
+      <td class="mcp-col-act">
+        <div class="mcp-act-group">
+          <button class="btn sm" data-mcp-toggle="${mcpEsc(c.client_id)}" data-mcp-dis="${c.disabled ? '0' : '1'}">${toggleLabel}</button>
+          <button class="btn sm" data-mcp-revoke="${mcpEsc(c.client_id)}">撤销令牌</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+
+  body.querySelectorAll('[data-mcp-toggle]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.mcpToggle;
+      const disabled = btn.dataset.mcpDis === '1';
+      try {
+        await api('POST', `/api/mcp/clients/${encodeURIComponent(id)}/toggle`, { disabled });
+        toast(disabled ? '客户端已禁用并撤销令牌' : '客户端已启用');
+        loadMCP();
+      } catch (e) { toast('操作失败：' + e.message); }
+    });
+  });
+  body.querySelectorAll('[data-mcp-revoke]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.mcpRevoke;
+      try {
+        await api('POST', `/api/mcp/clients/${encodeURIComponent(id)}/revoke`);
+        toast('已撤销该客户端全部令牌');
+        loadMCP();
+      } catch (e) { toast('撤销失败：' + e.message); }
+    });
+  });
+}
+
+function renderMCPWorkspaces() {
+  const wrap = document.getElementById('mcp-ws-list');
+  if (!wrap) return;
+  const entries = Object.entries(mcpState.workspaces || {}).filter(([, list]) => Array.isArray(list) && list.length);
+  if (!entries.length) {
+    wrap.innerHTML = '<div class="mcp-empty">暂无已同步的工作区（在 Worker 的 <code>workspaces.yaml</code> 登记后自动上报）</div>';
+    return;
+  }
+  wrap.innerHTML = entries.map(([nodeID, list]) => {
+    const items = list.map(ws => {
+      const tags = [
+        ws.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge mute">禁用</span>',
+        ws.read_enabled ? '<span class="badge info">只读</span>' : '',
+        ws.write_enabled ? '<span class="badge warn">可写</span>' : '',
+        ws.git_enabled ? '<span class="badge info">Git</span>' : '',
+        ws.tasks_enabled ? '<span class="badge info">检查任务</span>' : '',
+      ].filter(Boolean).join('');
+      return `<div class="mcp-ws-item">
+        <div>
+          <div class="mcp-ws-name">${mcpEsc(ws.name || ws.workspace_id)}</div>
+          <div class="mcp-sub">${mcpEsc(ws.workspace_id)}${ws.root_path ? ' · ' + mcpEsc(ws.root_path) : ''}</div>
+        </div>
+        <div class="mcp-ws-tags">${tags}</div>
+      </div>`;
+    }).join('');
+    return `<div class="mcp-ws-group">
+      <div class="mcp-ws-node"><span class="badge mute">${mcpEsc(nodeID)}</span><span>${list.length} 个工作区</span></div>
+      <div class="mcp-ws-items">${items}</div>
+    </div>`;
+  }).join('');
+}
+
+async function loadMCPAudit() {
+  const body = document.getElementById('mcp-audit-body');
+  if (!body) return;
+  const node = document.getElementById('mcp-audit-node')?.value.trim() || '';
+  const client = document.getElementById('mcp-audit-client')?.value.trim() || '';
+  const q = new URLSearchParams({ limit: '50' });
+  if (node) q.set('node_id', node);
+  if (client) q.set('client_id', client);
+  try {
+    const res = await api('GET', '/api/mcp/audit?' + q.toString());
+    const logs = res?.audits || [];
+    if (!logs.length) {
+      body.innerHTML = '<tr><td colspan="6" class="mcp-empty">暂无匹配的 MCP 调用记录</td></tr>';
+      return;
+    }
+    body.innerHTML = logs.map(a => {
+      const cls = a.result === 'ok' ? 'ok' : (a.result === 'denied' ? 'warn' : 'err');
+      const target = [a.node_id, a.workspace_id].filter(Boolean).join(' / ') || '—';
+      return `<tr>
+        <td>${mcpEsc(mcpFmtTime(a.created_at))}</td>
+        <td class="mcp-sub">${mcpEsc(a.client_id || '—')}</td>
+        <td>${mcpEsc(target)}</td>
+        <td><code>${mcpEsc(a.tool_name || a.operation || '—')}</code></td>
+        <td><span class="badge ${cls}">${mcpEsc(a.result)}${a.error_code ? ' · ' + mcpEsc(a.error_code) : ''}</span></td>
+        <td>${Number(a.duration_ms || 0)} ms</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="6" class="mcp-empty">加载审计失败：${mcpEsc(e.message)}</td></tr>`;
+  }
 }
 
 boot();

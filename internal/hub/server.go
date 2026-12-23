@@ -64,6 +64,11 @@ type Server struct {
 	// live 是心跳的内存态：15s 一次的心跳不每次都写库，读视图时用这里的 seen/指标。
 	liveMu sync.Mutex
 	live   map[string]*agentLiveness
+
+	// wsMu 保护工作区 RPC 挂起表和 Hello 同步的工作区摘要缓存。
+	wsMu      sync.Mutex
+	wsPending map[string]chan protocol.WorkspaceResponse
+	wsCache   map[string][]protocol.WorkspaceSummary
 }
 
 // New 组装 hub。
@@ -92,6 +97,8 @@ func New(cfg *Config, store *storage.Store, log *slog.Logger) (*Server, error) {
 		outRedactors: make(map[string]*redact.Stream),
 		authLimit:    newAuthLimiter(),
 		live:         make(map[string]*agentLiveness),
+		wsPending:    make(map[string]chan protocol.WorkspaceResponse),
+		wsCache:      make(map[string][]protocol.WorkspaceSummary),
 	}
 	s.cfg.Store(cfg)
 	return s, nil
@@ -133,6 +140,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/metrics", s.admin(http.HandlerFunc(s.handleMetrics)))
 	mux.Handle("POST /v1/admin/rotate", s.adminStrict(http.HandlerFunc(s.handleRotateAdmin)))
 	mux.Handle("POST /v1/admin/operator-password", s.adminStrict(http.HandlerFunc(s.handleSetOperatorPassword)))
+	mux.Handle("GET /v1/mcp/status", s.admin(http.HandlerFunc(s.handleMCPStatus)))
+	mux.Handle("GET /v1/mcp/clients", s.admin(http.HandlerFunc(s.handleMCPListClients)))
+	mux.Handle("PATCH /v1/mcp/clients/{id}", s.adminStrict(http.HandlerFunc(s.handleMCPPatchClient)))
+	mux.Handle("POST /v1/mcp/clients/{id}/revoke", s.adminStrict(http.HandlerFunc(s.handleMCPRevokeClient)))
+	mux.Handle("GET /v1/mcp/grants", s.admin(http.HandlerFunc(s.handleMCPListGrants)))
+	mux.Handle("POST /v1/mcp/grants", s.adminStrict(http.HandlerFunc(s.handleMCPAddGrant)))
+	mux.Handle("DELETE /v1/mcp/grants/{id}", s.adminStrict(http.HandlerFunc(s.handleMCPDeleteGrant)))
+	mux.Handle("GET /v1/mcp/workspaces", s.admin(http.HandlerFunc(s.handleMCPListWorkspaces)))
+	mux.Handle("GET /v1/mcp/audit", s.admin(http.HandlerFunc(s.handleMCPAudit)))
 	mux.Handle("GET /v1/healthz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fp": s.fp})
 	}))
@@ -171,6 +187,13 @@ func (s *Server) Run(ctx context.Context) error {
 	s.sweepOnce(ctx)
 	go s.sweepLoop(ctx)
 	go s.dispatchLoop(ctx)
+	if gw := s.newMCPGateway(); gw != nil {
+		go func() {
+			if err := gw.Run(ctx); err != nil {
+				s.log.Error("MCP Gateway 退出", "err", err)
+			}
+		}()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -442,6 +465,13 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("写节点画像失败", "node", nc.ID, "err", err)
 	}
 	s.forgetLive(nc.ID)
+	s.wsMu.Lock()
+	if len(hello.Workspaces) > 0 {
+		s.wsCache[nc.ID] = hello.Workspaces
+	} else {
+		delete(s.wsCache, nc.ID)
+	}
+	s.wsMu.Unlock()
 	s.setAgent(a)
 	// 对账：把 hub 认为正在跑、agent 也还在跑的任务留下；agent 已经丢了的要标 unknown。
 	if err := s.reconcile(ctx, a, hello); err != nil {
@@ -536,6 +566,14 @@ func (s *Server) onAgentMessage(ctx context.Context, a *agentConn, env *protocol
 			return err
 		}
 		return s.onResult(ctx, a, res)
+
+	case protocol.TypeWorkspaceResp:
+		var resp protocol.WorkspaceResponse
+		if err := env.Decode(&resp); err != nil {
+			return err
+		}
+		s.onWorkspaceResp(resp)
+		return nil
 
 	case protocol.TypeOutput:
 		var oc protocol.OutputChunk

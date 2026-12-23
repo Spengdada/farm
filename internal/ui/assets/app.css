@@ -2863,6 +2863,94 @@ a { color: var(--accent); text-decoration: none; }
   .pager { margin-left: auto; }
 }
 
+/* MCP 接入管理卡片 */
+
+.mcp-card { display: flex; flex-direction: column; gap: 14px; }
+.mcp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mcp-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.mcp-kpi {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mcp-kpi-label { font-size: .72rem; color: var(--muted); }
+.mcp-kpi-val { font-size: 1.05rem; font-weight: 680; letter-spacing: -.015em; }
+.mcp-stat-list code {
+  font-size: .78rem;
+  background: var(--surface-3);
+  padding: 2px 6px;
+  border-radius: 6px;
+  word-break: break-all;
+}
+.mcp-url-cell { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.mcp-hint { margin-top: 10px; }
+.mcp-table-wrap { border-radius: 12px; border: 1px solid var(--line); overflow: auto; }
+.mcp-table { width: 100%; border-collapse: collapse; font-size: .8rem; }
+.mcp-table th, .mcp-table td {
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.mcp-table th { font-size: .72rem; color: var(--muted); font-weight: 600; background: var(--surface-2); }
+.mcp-table tbody tr:last-child td { border-bottom: 0; }
+.mcp-col-act { text-align: right; }
+.mcp-act-group { display: flex; gap: 6px; justify-content: flex-end; }
+.mcp-sub { font-size: .7rem; color: var(--muted); margin-top: 2px; font-family: var(--mono, ui-monospace, monospace); }
+.mcp-empty { text-align: center; color: var(--muted); padding: 22px 12px; font-size: .8rem; }
+.mcp-ws-list { display: flex; flex-direction: column; gap: 10px; }
+.mcp-ws-group {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+}
+.mcp-ws-node { font-size: .78rem; font-weight: 650; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+.mcp-ws-items { display: flex; flex-direction: column; gap: 8px; }
+.mcp-ws-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.mcp-ws-name { font-size: .82rem; font-weight: 600; }
+.mcp-ws-tags { display: flex; gap: 5px; flex-wrap: wrap; }
+.mcp-audit-filter { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.mcp-audit-filter input {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: .78rem;
+  min-width: 150px;
+}
+
+@media (max-width: 720px) {
+  .mcp-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 /* 减少动效 */
 
 @media (prefers-reduced-motion: reduce) {

@@ -116,6 +116,95 @@ var migrations = []migration{
 		// 路径仍在 remote_path；URL 含一次性令牌，不写进 cmd，避免进审计与日志。
 		`ALTER TABLE jobs ADD COLUMN direct_json TEXT NOT NULL DEFAULT ''`,
 	}},
+
+	{version: 7, name: "v1.0.4-公网MCP与OAuth", stmts: []string{
+		`CREATE TABLE IF NOT EXISTS mcp_clients (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_id     TEXT NOT NULL UNIQUE,
+  client_name   TEXT NOT NULL DEFAULT '',
+  redirect_uris TEXT NOT NULL DEFAULT '[]',
+  disabled      INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+)`,
+		`CREATE TABLE IF NOT EXISTS mcp_auth_codes (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  code_hash             TEXT NOT NULL UNIQUE,
+  client_id             TEXT NOT NULL,
+  user_id               TEXT NOT NULL,
+  redirect_uri          TEXT NOT NULL,
+  code_challenge        TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL,
+  scope                 TEXT NOT NULL DEFAULT '',
+  expires_at            INTEGER NOT NULL,
+  used_at               INTEGER NOT NULL DEFAULT 0
+)`,
+		`CREATE TABLE IF NOT EXISTS mcp_tokens (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash   TEXT NOT NULL UNIQUE,
+  token_type   TEXT NOT NULL,
+  client_id    TEXT NOT NULL,
+  user_id      TEXT NOT NULL,
+  scope        TEXT NOT NULL DEFAULT '',
+  expires_at   INTEGER NOT NULL,
+  revoked_at   INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER NOT NULL,
+  rotated_from TEXT NOT NULL DEFAULT ''
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_tokens_client ON mcp_tokens(client_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_tokens_rotated ON mcp_tokens(rotated_from) WHERE rotated_from <> ''`,
+		`CREATE TABLE IF NOT EXISTS mcp_grants (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_id    TEXT NOT NULL,
+  user_id      TEXT NOT NULL,
+  node_id      TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  scope        TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL,
+  revoked_at   INTEGER NOT NULL DEFAULT 0
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_grants_client ON mcp_grants(client_id, user_id)`,
+		`CREATE TABLE IF NOT EXISTS mcp_file_capabilities (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash    TEXT NOT NULL UNIQUE,
+  client_id     TEXT NOT NULL,
+  user_id       TEXT NOT NULL,
+  node_id       TEXT NOT NULL,
+  workspace_id  TEXT NOT NULL,
+  operation     TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  max_size      INTEGER NOT NULL DEFAULT 0,
+  file_hash     TEXT NOT NULL DEFAULT '',
+  expires_at    INTEGER NOT NULL,
+  max_uses      INTEGER NOT NULL DEFAULT 1,
+  used_count    INTEGER NOT NULL DEFAULT 0,
+  revoked_at    INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL
+)`,
+		`CREATE TABLE IF NOT EXISTS mcp_audit_logs (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id       TEXT NOT NULL DEFAULT '',
+  user_id          TEXT NOT NULL DEFAULT '',
+  client_id        TEXT NOT NULL DEFAULT '',
+  node_id          TEXT NOT NULL DEFAULT '',
+  workspace_id     TEXT NOT NULL DEFAULT '',
+  tool_name        TEXT NOT NULL DEFAULT '',
+  operation        TEXT NOT NULL DEFAULT '',
+  target_path_hash TEXT NOT NULL DEFAULT '',
+  result           TEXT NOT NULL DEFAULT '',
+  error_code       TEXT NOT NULL DEFAULT '',
+  duration_ms      INTEGER NOT NULL DEFAULT 0,
+  created_at       INTEGER NOT NULL
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_audit_time ON mcp_audit_logs(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_mcp_audit_client ON mcp_audit_logs(client_id)`,
+		`CREATE TABLE IF NOT EXISTS mcp_transfer_usage (
+  node_id  TEXT NOT NULL,
+  period   TEXT NOT NULL,
+  bytes    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (node_id, period)
+)`,
+	}},
 }
 
 // migrate 把库推到最新版本。

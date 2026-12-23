@@ -56,6 +56,9 @@ type Config struct {
 	// TokenKey 是节点令牌的加密密钥文件（32 字节）。不填则令牌仍以明文存。
 	TokenKey string `yaml:"token_key,omitempty"`
 
+	// MCP 是公网 MCP Gateway 配置。默认关闭（Enabled=false），不影响现有 Hub 行为。
+	MCP MCPConfig `yaml:"mcp,omitempty"`
+
 	// key 是 TokenKey 读出来的内容，只在内存里。
 	key []byte `yaml:"-"`
 
@@ -70,6 +73,22 @@ type MeshConfig struct {
 	Peers          []string `yaml:"peers" json:"peers"`
 	MTU            int      `yaml:"mtu" json:"mtu"`
 	RelayWhitelist string   `yaml:"relay_whitelist" json:"relay_whitelist"`
+}
+
+// MCPConfig 是 Hub 内置公网 MCP Gateway 的配置（Nginx 反代到 Listen）。
+type MCPConfig struct {
+	Enabled             bool     `yaml:"enabled" json:"enabled"`
+	Listen              string   `yaml:"listen,omitempty" json:"listen,omitempty"`
+	PublicURL           string   `yaml:"public_url,omitempty" json:"public_url,omitempty"`
+	PreviewOrigin       string   `yaml:"preview_origin,omitempty" json:"preview_origin,omitempty"`
+	AllowedHosts        []string `yaml:"allowed_hosts,omitempty" json:"allowed_hosts,omitempty"`
+	AllowedOrigins      []string `yaml:"allowed_origins,omitempty" json:"allowed_origins,omitempty"`
+	ShowWorkspacePath   bool     `yaml:"show_workspace_path,omitempty" json:"show_workspace_path,omitempty"`
+	MaxCallsPerMin      int      `yaml:"max_calls_per_min,omitempty" json:"max_calls_per_min,omitempty"`
+	MaxConcurrent       int      `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+	MaxUploadBytes      int64    `yaml:"max_upload_bytes,omitempty" json:"max_upload_bytes,omitempty"`
+	MeteredDailyBytes   int64    `yaml:"metered_daily_bytes,omitempty" json:"metered_daily_bytes,omitempty"`
+	MeteredMonthlyBytes int64    `yaml:"metered_monthly_bytes,omitempty" json:"metered_monthly_bytes,omitempty"`
 }
 
 // TLSConfig 指向证书文件。文件不存在时由 hub 自动生成自签证书。
@@ -741,6 +760,7 @@ func (c *Config) Save() error {
 		Mesh      *MeshConfig  `yaml:"mesh,omitempty"`
 		KitAssets string       `yaml:"kit_assets,omitempty"`
 		TokenKey  string       `yaml:"token_key,omitempty"`
+		MCP       *MCPConfig   `yaml:"mcp,omitempty"`
 		Nodes     []NodeConfig `yaml:"nodes"`
 	}
 	var mesh *MeshConfig
@@ -748,13 +768,18 @@ func (c *Config) Save() error {
 		m := c.Mesh
 		mesh = &m
 	}
+	var mcpCfg *MCPConfig
+	if c.MCP.Enabled || c.MCP.Listen != "" || c.MCP.PublicURL != "" {
+		mc := c.MCP
+		mcpCfg = &mc
+	}
 	if err := enc.Encode(wire{
 		Listen: c.Listen, PublicURL: c.PublicURL,
 		TLS: c.TLS, AdminToken: c.AdminToken, AdminTokenEnc: c.AdminTokenEnc,
 		OperatorPasswordHash: c.OperatorPasswordHash,
 		DispatchState:        c.DispatchState,
 		StateDir:             c.StateDir, Defaults: c.Defaults, Limits: c.Limits,
-		Mesh: mesh, KitAssets: c.KitAssets, TokenKey: c.TokenKey, Nodes: c.Nodes,
+		Mesh: mesh, KitAssets: c.KitAssets, TokenKey: c.TokenKey, MCP: mcpCfg, Nodes: c.Nodes,
 	}); err != nil {
 		return err
 	}
