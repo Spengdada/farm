@@ -522,6 +522,7 @@
               <div class="seg" id="mcp-tabs" role="tablist" aria-label="MCP 管理分页">
                 <button type="button" role="tab" data-mcp-tab="overview" aria-selected="true">总览</button>
                 <button type="button" role="tab" data-mcp-tab="clients" aria-selected="false">客户端</button>
+                <button type="button" role="tab" data-mcp-tab="grants" aria-selected="false">授权</button>
                 <button type="button" role="tab" data-mcp-tab="workspaces" aria-selected="false">工作区</button>
                 <button type="button" role="tab" data-mcp-tab="audit" aria-selected="false">审计</button>
               </div>
@@ -576,6 +577,33 @@
                   </thead>
                   <tbody id="mcp-clients-body">
                     <tr><td colspan="5" class="mcp-empty">暂无已授权客户端</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 授权 -->
+            <div class="mcp-pane" data-mcp-pane="grants" hidden>
+              <div class="mcp-grant-form">
+                <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
+                <input id="mcp-grant-node" type="text" placeholder="节点 ID（如 pc1 或 *）">
+                <input id="mcp-grant-ws" type="text" placeholder="工作区 ID（如 * ）">
+                <input id="mcp-grant-scope" type="text" value="nodes:read workspace:read files:read files:search git:read" placeholder="Scope（空格分隔）">
+                <button class="btn sm primary" id="mcp-grant-add" type="button">添加授权</button>
+              </div>
+              <div class="table-wrap mcp-table-wrap">
+                <table class="mcp-table">
+                  <thead>
+                    <tr>
+                      <th>客户端</th>
+                      <th>节点</th>
+                      <th>工作区</th>
+                      <th>Scope</th>
+                      <th class="mcp-col-act">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mcp-grants-body">
+                    <tr><td colspan="5" class="mcp-empty">暂无授权记录（默认零权限，请先在上方添加授权）</td></tr>
                   </tbody>
                 </table>
               </div>

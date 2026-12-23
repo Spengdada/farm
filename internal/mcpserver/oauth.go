@@ -184,20 +184,115 @@ func validRedirectURI(raw string) bool {
 
 var authorizeTmpl = template.Must(template.New("auth").Parse(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Farm MCP 授权</title>
+<title>授权 {{.ClientName}} · Farm MCP</title>
 <style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px}
-.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;max-width:440px;width:100%}
-h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#94a3b8;margin:4px 0 16px}
-label{display:block;font-size:13px;margin:10px 0 4px;color:#cbd5e1}
-input[type=password]{width:100%;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;box-sizing:border-box}
-.scopes{display:flex;flex-direction:column;gap:6px;margin:8px 0 16px}
-.scope{display:flex;align-items:center;gap:8px;font-size:13px}
-.err{color:#fca5a5;font-size:13px;margin-bottom:10px}
-button{width:100%;padding:10px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+:root{
+  --bg:#f5f5f7;--card:#ffffff;--surface:#f7f8fa;--text:#1d1d1f;--sub:#5f6368;--muted:#86868b;
+  --border:rgba(0,0,0,.08);--border-strong:rgba(0,0,0,.15);
+  --accent:#0b57d0;--accent-hover:#0842a0;--accent-soft:rgba(11,87,208,.08);
+  --warn:#b25000;--warn-bg:rgba(255,159,10,.12);
+  --err:#c5221f;--err-bg:rgba(217,48,37,.08);
+  --shadow:0 2px 8px rgba(0,0,0,.04),0 24px 56px -24px rgba(15,23,42,.18);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#16171a;--card:#1f2125;--surface:#272a30;--text:#f5f5f7;--sub:#b4b8c2;--muted:#8b909c;
+    --border:rgba(255,255,255,.09);--border-strong:rgba(255,255,255,.18);
+    --accent:#4c8df6;--accent-hover:#6aa3ff;--accent-soft:rgba(76,141,246,.16);
+    --warn:#ffb74d;--warn-bg:rgba(255,183,77,.14);
+    --err:#ff7b72;--err-bg:rgba(255,123,114,.14);
+    --shadow:0 2px 12px rgba(0,0,0,.36),0 30px 70px -28px rgba(0,0,0,.68);
+  }
+}
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100vh;padding:24px 16px;
+  display:flex;justify-content:center;align-items:center;
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Google Sans","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif;
+  background:
+    radial-gradient(640px 360px at 16% 12%,rgba(66,133,244,.08),transparent 65%),
+    radial-gradient(560px 320px at 84% 88%,rgba(155,114,203,.07),transparent 65%),
+    var(--bg);
+  color:var(--text);-webkit-font-smoothing:antialiased;
+}
+.card{
+  width:100%;max-width:460px;background:var(--card);
+  border:1px solid var(--border);border-radius:24px;
+  padding:28px 26px 22px;box-shadow:var(--shadow);
+}
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.mark{
+  width:42px;height:42px;border-radius:14px;flex:0 0 auto;
+  display:grid;place-items:center;
+  background:linear-gradient(135deg,#4285f4 0%,#7b61ff 100%);
+  color:#fff;box-shadow:0 8px 20px -10px rgba(66,133,244,.65);
+}
+.brand-text{min-width:0}
+.kicker{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+h1{font-size:20px;line-height:1.25;font-weight:650;margin:2px 0 0;letter-spacing:-.02em}
+.desc{font-size:13.5px;line-height:1.55;color:var(--sub);margin:0 0 14px}
+.client-pill{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:5px 10px;border-radius:999px;background:var(--surface);
+  border:1px solid var(--border);font-size:12px;color:var(--sub);margin-bottom:16px;
+}
+.client-pill code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;color:var(--text)}
+.err{
+  background:var(--err-bg);color:var(--err);border:1px solid rgba(217,48,37,.22);
+  border-radius:12px;padding:10px 12px;font-size:13px;margin-bottom:14px;
+}
+.field-label{display:flex;align-items:center;justify-content:space-between;font-size:12.5px;font-weight:600;color:var(--text);margin:14px 0 8px}
+.field-label span{font-weight:400;color:var(--muted);font-size:11.5px}
+input[type=password]{
+  width:100%;height:42px;padding:0 13px;border-radius:12px;
+  border:1px solid var(--border-strong);background:var(--surface);
+  color:var(--text);font-size:14px;outline:none;transition:border-color .16s,box-shadow .16s,background .16s;
+}
+input[type=password]:focus{
+  border-color:var(--accent);background:var(--card);
+  box-shadow:0 0 0 3px var(--accent-soft);
+}
+.group-title{font-size:11.5px;font-weight:600;color:var(--muted);margin:14px 0 6px;display:flex;align-items:center;gap:6px}
+.scopes{display:grid;gap:6px}
+.scope{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:9px 12px;border-radius:12px;background:var(--surface);
+  border:1px solid var(--border);cursor:pointer;
+  transition:border-color .14s,background .14s;
+}
+.scope:hover{border-color:var(--border-strong)}
+.scope:has(input:checked){background:var(--accent-soft);border-color:rgba(11,87,208,.28)}
+.scope-left{display:flex;align-items:center;gap:10px;min-width:0}
+.scope input{width:16px;height:16px;accent-color:var(--accent);margin:0;flex:0 0 auto;cursor:pointer}
+.scope-label{font-size:13px;font-weight:500;color:var(--text)}
+.scope-code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:var(--muted);flex:0 0 auto}
+.badge-warn{font-size:10.5px;font-weight:600;color:var(--warn);background:var(--warn-bg);padding:2px 7px;border-radius:999px}
+.actions{margin-top:20px;display:flex;flex-direction:column;gap:10px}
+button[type=submit]{
+  width:100%;height:44px;border:0;border-radius:999px;
+  background:var(--accent);color:#fff;font-size:14.5px;font-weight:600;
+  cursor:pointer;transition:background .15s,transform .1s;
+}
+button[type=submit]:hover{background:var(--accent-hover)}
+button[type=submit]:active{transform:scale(.99)}
+.foot{
+  margin:14px 0 0;padding-top:12px;border-top:1px solid var(--border);
+  font-size:11.5px;line-height:1.5;color:var(--muted);text-align:center;
+}
 </style></head><body><div class="card">
-<h1>授权 {{.ClientName}} 访问 Farm</h1>
-<p>客户端 ID：{{.ClientID}}。默认仅授予只读权限，写操作与构建检查需手动勾选。</p>
+<div class="brand">
+  <div class="mark" aria-hidden="true">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+      <path d="M12 2.5c.8 5.2 4.3 8.7 9.5 9.5-5.2.8-8.7 4.3-9.5 9.5-.8-5.2-4.3-8.7-9.5-9.5 5.2-.8 8.7-4.3 9.5-9.5Z" fill="currentColor"/>
+    </svg>
+  </div>
+  <div class="brand-text">
+    <div class="kicker">Farm MCP Gateway</div>
+    <h1>连接 {{.ClientName}} 到 Farm</h1>
+  </div>
+</div>
+<p class="desc">通过 OAuth 2.1 + PKCE 安全接入。授权后默认无节点访问权限，需在 Farm 控制台「设置 → MCP 接入 → 授权」中按需放行。</p>
+<div class="client-pill">客户端 ID <code>{{.ClientID}}</code></div>
 {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
 <form method="POST" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="{{.ClientID}}">
@@ -205,18 +300,40 @@ button{width:100%;padding:10px;border:0;border-radius:8px;background:#3b82f6;col
 <input type="hidden" name="state" value="{{.State}}">
 <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
 <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
-<label>Farm 管理令牌或运维密码</label>
-<input type="password" name="credential" required autofocus placeholder="输入管理员令牌或运维密码">
-<label>授权权限（Scopes）</label>
+<label class="field-label" for="cred">Farm 管理令牌或运维密码<span>仅用于本次验证</span></label>
+<input id="cred" type="password" name="credential" required autofocus autocomplete="current-password" placeholder="输入管理员令牌或运维密码">
+<div class="group-title">只读权限（推荐默认保留）</div>
 <div class="scopes">
-{{range .Scopes}}<label class="scope"><input type="checkbox" name="scope" value="{{.Name}}" {{if .Checked}}checked{{end}}> {{.Name}}</label>{{end}}
+{{range .ReadScopes}}<label class="scope"><span class="scope-left"><input type="checkbox" name="scope" value="{{.Name}}" {{if .Checked}}checked{{end}}><span class="scope-label">{{.Label}}</span></span><span class="scope-code">{{.Name}}</span></label>{{end}}
 </div>
-<button type="submit">确认授权</button>
-</form></div></body></html>`))
+<div class="group-title">写入、任务与传输权限 <span class="badge-warn">按需勾选</span></div>
+<div class="scopes">
+{{range .WriteScopes}}<label class="scope"><span class="scope-left"><input type="checkbox" name="scope" value="{{.Name}}" {{if .Checked}}checked{{end}}><span class="scope-label">{{.Label}}</span></span><span class="scope-code">{{.Name}}</span></label>{{end}}
+</div>
+<div class="actions">
+  <button type="submit">允许连接</button>
+</div>
+</form>
+<p class="foot">OAuth 2.1 · PKCE S256 · Persistent Linking · 不开放任意 Shell</p>
+</div></body></html>`))
 
 type scopeOption struct {
 	Name    string
+	Label   string
 	Checked bool
+}
+
+var scopeLabels = map[string]string{
+	"nodes:read":     "查看授权节点状态",
+	"workspace:read": "查看已登记工作区",
+	"files:read":     "浏览与读取文件",
+	"files:search":   "搜索工作区内容",
+	"git:read":       "查看 Git 状态与差异",
+	"files:write":    "写入与修补文件",
+	"git:write":      "执行 Git 写操作",
+	"tasks:run":      "运行预注册构建检查",
+	"files:upload":   "创建文件上传链接",
+	"files:download": "创建下载与预览链接",
 }
 
 func (g *Gateway) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
@@ -249,9 +366,17 @@ func (g *Gateway) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 	for _, s := range DefaultReadOnlyScopes {
 		def[s] = true
 	}
-	opts := make([]scopeOption, 0, len(AllScopes))
+	var readOpts, writeOpts []scopeOption
 	for _, s := range AllScopes {
-		opts = append(opts, scopeOption{Name: s, Checked: def[s]})
+		opt := scopeOption{Name: s, Label: scopeLabels[s], Checked: def[s]}
+		if opt.Label == "" {
+			opt.Label = s
+		}
+		if def[s] {
+			readOpts = append(readOpts, opt)
+		} else {
+			writeOpts = append(writeOpts, opt)
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -262,7 +387,8 @@ func (g *Gateway) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 		"State":               state,
 		"CodeChallenge":       challenge,
 		"CodeChallengeMethod": method,
-		"Scopes":              opts,
+		"ReadScopes":          readOpts,
+		"WriteScopes":         writeOpts,
 	})
 }
 

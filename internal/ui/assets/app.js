@@ -3219,7 +3219,7 @@ async function boot() {
  * 设置 -> MCP 接入管理
  * -------------------------------------------------------------------------- */
 
-let mcpState = { tab: 'overview', status: null, clients: [], workspaces: {}, audits: [], bound: false };
+let mcpState = { tab: 'overview', status: null, clients: [], grants: [], workspaces: {}, audits: [], bound: false };
 
 function bindMCP() {
   if (mcpState.bound) return;
@@ -3235,6 +3235,7 @@ function bindMCP() {
         p.hidden = p.dataset.mcpPane !== tab;
       });
       if (tab === 'audit') loadMCPAudit();
+      if (tab === 'grants') renderMCPGrants();
     });
   });
   const refreshBtn = document.getElementById('mcp-refresh');
@@ -3247,6 +3248,22 @@ function bindMCP() {
   });
   const auditGo = document.getElementById('mcp-audit-go');
   if (auditGo) auditGo.addEventListener('click', () => loadMCPAudit());
+  const grantAdd = document.getElementById('mcp-grant-add');
+  if (grantAdd) grantAdd.addEventListener('click', async () => {
+    const client_id = (document.getElementById('mcp-grant-client')?.value || '').trim();
+    const node_id = (document.getElementById('mcp-grant-node')?.value || '').trim();
+    const workspace_id = (document.getElementById('mcp-grant-ws')?.value || '').trim();
+    const scope = (document.getElementById('mcp-grant-scope')?.value || '').trim();
+    if (!client_id || !node_id || !workspace_id || !scope) {
+      toast('请填写客户端、节点 ID、工作区 ID 和 Scope');
+      return;
+    }
+    try {
+      await api('POST', '/api/mcp/grants', { client_id, user_id: 'admin', node_id, workspace_id, scope });
+      toast('已添加授权');
+      await loadMCP();
+    } catch (e) { toast('添加授权失败：' + e.message); }
+  });
 }
 
 function mcpEsc(s) {
@@ -3265,16 +3282,19 @@ async function loadMCP() {
   const badge = document.getElementById('mcp-badge');
   if (!badge) return;
   try {
-    const [st, cl, ws] = await Promise.all([
+    const [st, cl, gr, ws] = await Promise.all([
       api('GET', '/api/mcp/status'),
       api('GET', '/api/mcp/clients'),
+      api('GET', '/api/mcp/grants'),
       api('GET', '/api/mcp/workspaces'),
     ]);
     mcpState.status = st;
     mcpState.clients = cl?.clients || [];
+    mcpState.grants = gr?.grants || [];
     mcpState.workspaces = ws?.workspaces || {};
     renderMCPStatus();
     renderMCPClients();
+    renderMCPGrants();
     renderMCPWorkspaces();
     if (mcpState.tab === 'audit') await loadMCPAudit();
   } catch (err) {
@@ -3352,6 +3372,45 @@ function renderMCPClients() {
         await api('POST', `/api/mcp/clients/${encodeURIComponent(id)}/revoke`);
         toast('已撤销该客户端全部令牌');
         loadMCP();
+      } catch (e) { toast('撤销失败：' + e.message); }
+    });
+  });
+}
+
+function renderMCPGrants() {
+  const sel = document.getElementById('mcp-grant-client');
+  if (sel) {
+    const cur = sel.value;
+    const opts = ['<option value="">选择客户端</option>'].concat(
+      (mcpState.clients || []).map(c => `<option value="${mcpEsc(c.client_id)}">${mcpEsc(c.client_name || 'MCP')} (${mcpEsc(c.client_id)})</option>`)
+    );
+    sel.innerHTML = opts.join('');
+    if (cur) sel.value = cur;
+    else if ((mcpState.clients || []).length === 1) sel.value = mcpState.clients[0].client_id;
+  }
+  const body = document.getElementById('mcp-grants-body');
+  if (!body) return;
+  const list = (mcpState.grants || []).filter(g => !g.revoked_at || String(g.revoked_at).startsWith('0001'));
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="5" class="mcp-empty">暂无授权记录（默认零权限，请先在上方添加授权）</td></tr>';
+    return;
+  }
+  body.innerHTML = list.map(g => {
+    const scopes = String(g.scope || '').split(/\s+/).filter(Boolean).map(s => `<span class="badge info">${mcpEsc(s)}</span>`).join(' ');
+    return `<tr>
+      <td><div class="mcp-sub">${mcpEsc(g.client_id)}</div></td>
+      <td><span class="badge mute">${mcpEsc(g.node_id)}</span></td>
+      <td><code>${mcpEsc(g.workspace_id)}</code></td>
+      <td><div class="mcp-ws-tags">${scopes}</div></td>
+      <td class="mcp-col-act"><button class="btn sm" data-mcp-grant-del="${mcpEsc(g.id)}">撤销</button></td>
+    </tr>`;
+  }).join('');
+  body.querySelectorAll('[data-mcp-grant-del]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api('DELETE', `/api/mcp/grants/${encodeURIComponent(btn.dataset.mcpGrantDel)}`);
+        toast('已撤销授权');
+        await loadMCP();
       } catch (e) { toast('撤销失败：' + e.message); }
     });
   });
