@@ -542,9 +542,14 @@ FROM mcp_file_capabilities WHERE token_hash=?`, tokenHash).
 			_ = tx.Rollback()
 			return ErrNotFound
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE mcp_file_capabilities SET used_count = used_count + 1 WHERE id=?`, c.ID); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE mcp_file_capabilities SET used_count = used_count + 1 WHERE id=? AND revoked_at=0 AND used_count < max_uses`, c.ID)
+		if err != nil {
 			_ = tx.Rollback()
 			return err
+		}
+		if aff, _ := res.RowsAffected(); aff != 1 {
+			_ = tx.Rollback()
+			return ErrNotFound
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -630,6 +635,10 @@ FROM mcp_file_capabilities WHERE token_hash=?`, tokenHash).
 		return nil, err
 	}
 	if c.Operation != expectedOp || rev > 0 || exp < time.Now().Unix() {
+		return nil, ErrNotFound
+	}
+	// download 的 used_count 记录累计字节数，upload/preview 记录使用次数。
+	if expectedOp != "download" && c.UsedCount >= c.MaxUses {
 		return nil, ErrNotFound
 	}
 	c.ExpiresAt = time.Unix(exp, 0)

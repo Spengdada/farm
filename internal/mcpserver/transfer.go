@@ -325,7 +325,9 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing token", http.StatusBadRequest)
 		return
 	}
-	capEntry, err := g.store.UseMCPFileCap(r.Context(), storage.HashMCPToken(tok), "upload")
+	tokenHash := storage.HashMCPToken(tok)
+	// 先校验授权有效性（不消费），避免并发受限时白白消耗一次性上传授权。
+	capEntry, err := g.store.GetMCPFileCap(r.Context(), tokenHash, "upload")
 	if err != nil {
 		http.Error(w, "上传链接无效、已过期或已使用", http.StatusForbidden)
 		return
@@ -335,6 +337,12 @@ func (g *Gateway) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rel()
+	// 获取并发名额后再原子消费一次性授权；若消费失败，defer rel() 自动释放名额。
+	capEntry, err = g.store.UseMCPFileCap(r.Context(), tokenHash, "upload")
+	if err != nil {
+		http.Error(w, "上传链接无效、已过期或已使用", http.StatusForbidden)
+		return
+	}
 	limit := capEntry.MaxSize
 	if limit <= 0 || limit > g.opt.MaxUploadBytes {
 		limit = g.opt.MaxUploadBytes
@@ -408,7 +416,9 @@ func (g *Gateway) handlePreview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing token", http.StatusBadRequest)
 		return
 	}
-	capEntry, err := g.store.UseMCPFileCap(r.Context(), storage.HashMCPToken(tok), "preview")
+	tokenHash := storage.HashMCPToken(tok)
+	// 先校验授权有效性（不扣减次数），避免并发受限时消耗预览次数。
+	capEntry, err := g.store.GetMCPFileCap(r.Context(), tokenHash, "preview")
 	if err != nil {
 		http.Error(w, "预览链接无效、已过期或超出使用次数", http.StatusForbidden)
 		return
@@ -418,6 +428,12 @@ func (g *Gateway) handlePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rel()
+	// 获取并发名额后再原子扣减预览次数；若失败，defer rel() 自动释放名额。
+	capEntry, err = g.store.UseMCPFileCap(r.Context(), tokenHash, "preview")
+	if err != nil {
+		http.Error(w, "预览链接无效、已过期或超出使用次数", http.StatusForbidden)
+		return
+	}
 
 	resp, err := g.backend.WorkspaceCall(r.Context(), capEntry.NodeID, protocol.WorkspaceRequest{
 		RequestID:    newRandomToken(8),
