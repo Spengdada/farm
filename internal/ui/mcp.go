@@ -3,9 +3,75 @@ package ui
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/spengdada/farm/internal/workspace"
 )
+
+type localWorkspaceFile struct {
+	Workspaces []workspace.Config `yaml:"workspaces"`
+}
+
+func localWorkspacesPath(cfgPath string) string {
+	if env := strings.TrimSpace(os.Getenv("FARM_WORK_DIR")); env != "" {
+		return filepath.Join(env, "workspaces.yaml")
+	}
+	if runtime.GOOS == "windows" {
+		if fi, err := os.Stat(`D:\farm-work`); err == nil && fi.IsDir() {
+			return filepath.Join(`D:\farm-work`, "workspaces.yaml")
+		}
+		if fi, err := os.Stat(`C:\farm-work`); err == nil && fi.IsDir() {
+			return filepath.Join(`C:\farm-work`, "workspaces.yaml")
+		}
+	} else {
+		if fi, err := os.Stat("/var/lib/farm/work"); err == nil && fi.IsDir() {
+			return "/var/lib/farm/work/workspaces.yaml"
+		}
+	}
+	if cfgPath != "" {
+		return filepath.Join(filepath.Dir(cfgPath), "work", "workspaces.yaml")
+	}
+	return "workspaces.yaml"
+}
+
+func readLocalWorkspaces(path string) ([]workspace.Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []workspace.Config{}, nil
+		}
+		return nil, err
+	}
+	var fc localWorkspaceFile
+	if err := yaml.Unmarshal(b, &fc); err != nil {
+		return nil, err
+	}
+	if fc.Workspaces == nil {
+		return []workspace.Config{}, nil
+	}
+	return fc.Workspaces, nil
+}
+
+func writeLocalWorkspaces(path string, list []workspace.Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	b, err := yaml.Marshal(localWorkspaceFile{Workspaces: list})
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
 
 func (s *server) handleMCPStatus(w http.ResponseWriter, r *http.Request) {
 	out, err := s.cli().MCPStatus(r.Context())
@@ -103,6 +169,142 @@ func (s *server) handleMCPWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) handleMCPLocalWorkspaces(w http.ResponseWriter, r *http.Request) {
+	path := localWorkspacesPath(s.cfgPath)
+	list, err := readLocalWorkspaces(path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取本机工作区配置失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":       path,
+		"os":         runtime.GOOS,
+		"workspaces": list,
+	})
+}
+
+func (s *server) handleMCPLocalWorkspaceSave(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		WorkspaceID  string `json:"workspace_id"`
+		Name         string `json:"name"`
+		RootPath     string `json:"root_path"`
+		Enabled      *bool  `json:"enabled"`
+		ReadEnabled  *bool  `json:"read_enabled"`
+		WriteEnabled bool   `json:"write_enabled"`
+		GitEnabled   bool   `json:"git_enabled"`
+		TasksEnabled bool   `json:"tasks_enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数解析失败")
+		return
+	}
+	id := strings.TrimSpace(in.WorkspaceID)
+	root := strings.TrimSpace(in.RootPath)
+	if id == "" || root == "" {
+		writeErr(w, http.StatusBadRequest, "工作区 ID 和目录路径不能为空")
+		return
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效目录路径："+err.Error())
+		return
+	}
+	abs = filepath.Clean(abs)
+	fi, err := os.Stat(abs)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "目录不存在或无法访问："+abs)
+		return
+	}
+	if !fi.IsDir() {
+		writeErr(w, http.StatusBadRequest, "目标路径不是目录："+abs)
+		return
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	readEnabled := true
+	if in.ReadEnabled != nil {
+		readEnabled = *in.ReadEnabled
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = id
+	}
+	cfg := workspace.Config{
+		WorkspaceID:  id,
+		Name:         name,
+		RootPath:     abs,
+		Enabled:      enabled,
+		ReadEnabled:  readEnabled,
+		WriteEnabled: in.WriteEnabled,
+		GitEnabled:   in.GitEnabled,
+		TasksEnabled: in.TasksEnabled,
+	}
+	path := localWorkspacesPath(s.cfgPath)
+	list, err := readLocalWorkspaces(path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取现有工作区失败："+err.Error())
+		return
+	}
+	replaced := false
+	for i := range list {
+		if list[i].WorkspaceID == id {
+			list[i] = cfg
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, cfg)
+	}
+	if err := writeLocalWorkspaces(path, list); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存 workspaces.yaml 失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"path":       path,
+		"workspaces": list,
+	})
+}
+
+func (s *server) handleMCPLocalWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少工作区 ID")
+		return
+	}
+	path := localWorkspacesPath(s.cfgPath)
+	list, err := readLocalWorkspaces(path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取现有工作区失败："+err.Error())
+		return
+	}
+	kept := make([]workspace.Config, 0, len(list))
+	removed := false
+	for _, ws := range list {
+		if ws.WorkspaceID == id {
+			removed = true
+			continue
+		}
+		kept = append(kept, ws)
+	}
+	if !removed {
+		writeErr(w, http.StatusNotFound, "工作区不存在")
+		return
+	}
+	if err := writeLocalWorkspaces(path, kept); err != nil {
+		writeErr(w, http.StatusInternalServerError, "更新 workspaces.yaml 失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"path":       path,
+		"workspaces": kept,
+	})
 }
 
 func (s *server) handleMCPAudit(w http.ResponseWriter, r *http.Request) {

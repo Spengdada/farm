@@ -5,12 +5,13 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-const VIEW_TITLES = { fleet: '概览', hubs: 'Hub', jobs: '任务', audit: '记录', settings: '设置' };
+const VIEW_TITLES = { fleet: '概览', hubs: 'Hub', jobs: '任务', audit: '记录', mcp: 'MCP', settings: '设置' };
 const VIEW_SUBS = {
   fleet: '所有设备的在线状态、负载与磁盘余量',
   hubs: '当前 Hub、证书与运行指标',
   jobs: '按设备、命令与时间筛选；点行看实时输出',
   audit: '谁在什么时候对哪台设备做了什么',
+  mcp: '外部 AI 接入授权、工作区目录与调用审计',
   settings: '本机控制台、服务与外观设置',
 };
 
@@ -452,7 +453,8 @@ function setView(view, opts = {}) {
     loadJobs(1);
   }
   if (view === 'audit') { fillAuditFilters(); loadAudit(true); }
-  if (view === 'settings') { renderSettings(); loadService(); loadMCP(); }
+  if (view === 'mcp') { loadMCP(); }
+  if (view === 'settings') { renderSettings(); loadService(); }
   if (location.hash !== '#' + view) {
     history.replaceState(null, '', location.pathname + location.search + '#' + view);
   }
@@ -2802,7 +2804,8 @@ function refreshCurrent() {
   if (state.view === 'hubs') { loadMetrics(); return loadOverview(); }
   if (state.view === 'audit') return loadAudit(true);
   if (state.view === 'jobs') return loadJobs(state.jobsPage);
-  if (state.view === 'settings') { loadService(); loadMCP(); return loadOverview(); }
+  if (state.view === 'mcp') { return loadMCP(); }
+  if (state.view === 'settings') { loadService(); return loadOverview(); }
   return loadOverview();
 }
 
@@ -3211,15 +3214,16 @@ async function boot() {
   fillAuditFilters();
   fillJobFilters();
   loadMetrics();
-  if (state.view === 'settings') { loadService(); loadMCP(); }
+  if (state.view === 'mcp') { loadMCP(); }
+  if (state.view === 'settings') { loadService(); }
   startTimer();
 }
 
 /* --------------------------------------------------------------------------
- * 设置 -> MCP 接入管理
+ * MCP 独立视图
  * -------------------------------------------------------------------------- */
 
-let mcpState = { tab: 'overview', status: null, clients: [], grants: [], workspaces: {}, audits: [], bound: false };
+let mcpState = { tab: 'grants', status: null, clients: [], grants: [], workspaces: {}, localWS: [], localWSPath: '', localOS: '', audits: [], bound: false };
 
 function bindMCP() {
   if (mcpState.bound) return;
@@ -3236,7 +3240,31 @@ function bindMCP() {
       });
       if (tab === 'audit') loadMCPAudit();
       if (tab === 'grants') renderMCPGrants();
+      if (tab === 'workspaces') renderMCPLocalWorkspaces();
     });
+  });
+  const wsSave = document.getElementById('mcp-ws-save');
+  if (wsSave) wsSave.addEventListener('click', async () => {
+    const workspace_id = (document.getElementById('mcp-ws-id')?.value || '').trim();
+    const root_path = (document.getElementById('mcp-ws-root')?.value || '').trim();
+    const read_enabled = !!document.getElementById('mcp-ws-read')?.checked;
+    const write_enabled = !!document.getElementById('mcp-ws-write')?.checked;
+    const git_enabled = !!document.getElementById('mcp-ws-git')?.checked;
+    const tasks_enabled = !!document.getElementById('mcp-ws-tasks')?.checked;
+    if (!workspace_id || !root_path) {
+      toast('请填写工作区 ID 和目录路径');
+      return;
+    }
+    try {
+      const res = await api('POST', '/api/mcp/local-workspaces', {
+        workspace_id, name: workspace_id, root_path, enabled: true,
+        read_enabled, write_enabled, git_enabled, tasks_enabled,
+      });
+      mcpState.localWS = res?.workspaces || [];
+      mcpState.localWSPath = res?.path || mcpState.localWSPath;
+      renderMCPLocalWorkspaces();
+      toast('已保存本机 workspaces.yaml（重启/重连 Agent 后上报到 Hub）');
+    } catch (e) { toast('保存失败：' + e.message); }
   });
   const refreshBtn = document.getElementById('mcp-refresh');
   if (refreshBtn) refreshBtn.addEventListener('click', () => loadMCP());
@@ -3300,19 +3328,26 @@ async function loadMCP() {
       api('GET', '/api/mcp/clients'),
       api('GET', '/api/mcp/grants'),
       api('GET', '/api/mcp/workspaces'),
+      api('GET', '/api/mcp/local-workspaces').catch(() => null),
     ];
     if (!state.overview?.nodes?.length) {
       reqs.push(api('GET', '/api/overview').catch(() => null));
     }
-    const [st, cl, gr, ws, ov] = await Promise.all(reqs);
+    const [st, cl, gr, ws, lws, ov] = await Promise.all(reqs);
     if (ov && Array.isArray(ov.nodes)) state.overview = ov;
     mcpState.status = st;
     mcpState.clients = cl?.clients || [];
     mcpState.grants = gr?.grants || [];
     mcpState.workspaces = ws?.workspaces || {};
+    if (lws) {
+      mcpState.localWS = lws.workspaces || [];
+      mcpState.localWSPath = lws.path || '';
+      mcpState.localOS = lws.os || '';
+    }
     renderMCPStatus();
     renderMCPClients();
     renderMCPGrants();
+    renderMCPLocalWorkspaces();
     renderMCPWorkspaces();
     if (mcpState.tab === 'audit') await loadMCPAudit();
   } catch (err) {
@@ -3329,13 +3364,16 @@ function renderMCPStatus() {
   const badge = document.getElementById('mcp-badge');
   if (badge) {
     badge.className = enabled ? 'badge ok' : 'badge mute';
-    badge.textContent = enabled ? '已启用' : '未启用';
+    badge.textContent = enabled ? '运行中' : '未启用';
   }
+  const navDot = document.getElementById('nav-mcp-dot');
+  if (navDot) navDot.dataset.state = enabled ? 'ok' : 'idle';
   const wsTotal = Object.values(mcpState.workspaces || {}).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+  const activeGrants = (mcpState.grants || []).filter(g => !g.revoked_at || String(g.revoked_at).startsWith('0001')).length;
   const el = id => document.getElementById(id);
-  if (el('mcp-kpi-state')) el('mcp-kpi-state').textContent = enabled ? '运行中' : '未启用';
   if (el('mcp-kpi-total')) el('mcp-kpi-total').textContent = String(st.total_clients ?? 0);
   if (el('mcp-kpi-active')) el('mcp-kpi-active').textContent = String(st.active_clients ?? 0);
+  if (el('mcp-kpi-grants')) el('mcp-kpi-grants').textContent = String(activeGrants);
   if (el('mcp-kpi-ws')) el('mcp-kpi-ws').textContent = String(wsTotal);
 
   const endpoint = st.public_url ? String(st.public_url).replace(/\/$/, '') + '/mcp' : '';
@@ -3480,6 +3518,94 @@ function renderMCPGrants() {
         toast('已撤销授权');
         await loadMCP();
       } catch (e) { toast('撤销失败：' + e.message); }
+    });
+  });
+}
+
+function renderMCPLocalWorkspaces() {
+  const pathEl = document.getElementById('mcp-local-ws-path');
+  if (pathEl) pathEl.textContent = mcpState.localWSPath || 'workspaces.yaml';
+  const presetsEl = document.getElementById('mcp-ws-presets');
+  if (presetsEl) {
+    const isWin = (mcpState.localOS || '').toLowerCase() === 'windows' || navigator.userAgent.includes('Windows');
+    const presets = isWin
+      ? [
+          { id: 'c_drive', root: 'C:\\', label: '开放 C:\\ (只读)', danger: true },
+          { id: 'd_drive', root: 'D:\\', label: '开放 D:\\ (只读)', danger: true },
+        ]
+      : [
+          { id: 'root', root: '/', label: '开放 / (只读)', danger: true },
+        ];
+    presetsEl.innerHTML = presets.map(p =>
+      `<button class="btn sm ${p.danger ? 'danger-soft' : ''}" type="button" data-mcp-ws-preset="${mcpEsc(p.id)}" data-mcp-ws-root="${mcpEsc(p.root)}">${mcpEsc(p.label)}</button>`
+    ).join('');
+    presetsEl.querySelectorAll('[data-mcp-ws-preset]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.mcpWsPreset;
+        const root = btn.dataset.mcpWsRoot;
+        if (!window.confirm(`确定向已授权 AI 开放整个 ${root}（默认只读，仍拦截 .env/私钥）？\n保存后需重启/重连本机 Agent 生效。`)) return;
+        try {
+          const res = await api('POST', '/api/mcp/local-workspaces', {
+            workspace_id: id, name: root, root_path: root, enabled: true,
+            read_enabled: true, write_enabled: false, git_enabled: true, tasks_enabled: false,
+          });
+          mcpState.localWS = res?.workspaces || [];
+          renderMCPLocalWorkspaces();
+          toast(`已添加 ${root}（只读），重启/重连 Agent 后生效`);
+        } catch (e) { toast('保存失败：' + e.message); }
+      });
+    });
+  }
+  const listEl = document.getElementById('mcp-local-ws-list');
+  if (!listEl) return;
+  const list = mcpState.localWS || [];
+  if (!list.length) {
+    listEl.innerHTML = '<div class="mcp-empty">本机暂无工作区 — 在上方填写目录或点右上角快捷按钮即可添加</div>';
+    return;
+  }
+  listEl.innerHTML = list.map(ws => {
+    const tags = [
+      ws.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge mute">禁用</span>',
+      ws.read_enabled ? '<span class="badge info">只读</span>' : '',
+      ws.write_enabled ? '<span class="badge warn">可写</span>' : '',
+      ws.git_enabled ? '<span class="badge info">Git</span>' : '',
+      ws.tasks_enabled ? '<span class="badge info">任务</span>' : '',
+    ].filter(Boolean).join('');
+    return `<div class="mcp-ws-item">
+      <div>
+        <div class="mcp-ws-name">${mcpEsc(ws.name || ws.workspace_id)}</div>
+        <div class="mcp-sub">${mcpEsc(ws.workspace_id)} · ${mcpEsc(ws.root_path || '')}</div>
+      </div>
+      <div class="mcp-ws-tags">
+        ${tags}
+        <button class="btn sm" type="button" data-mcp-lws-edit="${mcpEsc(ws.workspace_id)}">编辑</button>
+        <button class="btn sm" type="button" data-mcp-lws-del="${mcpEsc(ws.workspace_id)}">移除</button>
+      </div>
+    </div>`;
+  }).join('');
+  listEl.querySelectorAll('[data-mcp-lws-edit]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ws = (mcpState.localWS || []).find(w => w.workspace_id === btn.dataset.mcpLwsEdit);
+      if (!ws) return;
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+      setVal('mcp-ws-id', ws.workspace_id || '');
+      setVal('mcp-ws-root', ws.root_path || '');
+      setChk('mcp-ws-read', ws.read_enabled);
+      setChk('mcp-ws-write', ws.write_enabled);
+      setChk('mcp-ws-git', ws.git_enabled);
+      setChk('mcp-ws-tasks', ws.tasks_enabled);
+    });
+  });
+  listEl.querySelectorAll('[data-mcp-lws-del]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.mcpLwsDel;
+      try {
+        const res = await api('DELETE', `/api/mcp/local-workspaces/${encodeURIComponent(id)}`);
+        mcpState.localWS = res?.workspaces || [];
+        renderMCPLocalWorkspaces();
+        toast(`已移除工作区 ${id}`);
+      } catch (e) { toast('移除失败：' + e.message); }
     });
   });
 }
