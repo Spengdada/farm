@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -527,26 +528,51 @@ func TestDownloadRangeChargesFullW2HAndSeparateH2C(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusPartialContent {
 		t.Fatalf("expected 206 Partial Content, got %d", resp.StatusCode)
 	}
+	if len(body) != rangeSize {
+		t.Fatalf("expected %d byte range body, got %d", rangeSize, len(body))
+	}
 
+	// HTTP 响应体发送完成与服务端 handler 收尾记录存在极短竞态窗口，轮询等待结算落盘。
 	dayKey := time.Now().UTC().Format("2006-01-02")
-	mainUsed, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey)
-	w2h, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey+":w2h")
-	h2c, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey+":h2c")
+	var mainUsed, w2h, h2c int64
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mainUsed, _ = gw.store.GetTransferBytes(context.Background(), "lte1", dayKey)
+		w2h, _ = gw.store.GetTransferBytes(context.Background(), "lte1", dayKey+":w2h")
+		h2c, _ = gw.store.GetTransferBytes(context.Background(), "lte1", dayKey+":h2c")
+		if mainUsed == int64(fullSize) && w2h == int64(fullSize) && h2c == int64(rangeSize) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if mainUsed != int64(fullSize) || w2h != int64(fullSize) || h2c != int64(rangeSize) {
 		t.Fatalf("expected main=%d w2h=%d h2c=%d, got main=%d w2h=%d h2c=%d",
 			fullSize, fullSize, rangeSize, mainUsed, w2h, h2c)
 	}
 
-	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
-	if err != nil {
-		t.Fatal(err)
+	var usedBytes int64
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
+		if err != nil {
+			t.Fatal(err)
+		}
+		usedBytes = c.UsedBytes
+		if usedBytes == int64(rangeSize) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if c.UsedBytes != int64(rangeSize) {
-		t.Fatalf("expected client UsedBytes=%d, got %d", rangeSize, c.UsedBytes)
+	if usedBytes != int64(rangeSize) {
+		t.Fatalf("expected client UsedBytes=%d, got %d", rangeSize, usedBytes)
 	}
 }
 
