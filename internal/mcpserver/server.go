@@ -273,6 +273,14 @@ func (g *Gateway) cleanupOldAsyncTasks(now time.Time, maxAge time.Duration) {
 	}
 }
 
+func (g *Gateway) cleanupExpiredOAuthRates(now time.Time) {
+	for k, w := range g.oauthRates {
+		if now.Sub(w.start) >= 2*time.Minute {
+			delete(g.oauthRates, k)
+		}
+	}
+}
+
 // Handler 返回完整 HTTP 路由。
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -335,6 +343,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 				g.mu.Lock()
 				g.cleanupExpiredSessions(now)
 				g.cleanupOldAsyncTasks(now, 30*time.Minute)
+				g.cleanupExpiredOAuthRates(now)
 				g.mu.Unlock()
 			}
 		}
