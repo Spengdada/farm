@@ -505,14 +505,6 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Notification (无 ID) 返回 202 Accepted
-	if len(req.ID) == 0 || string(req.ID) == "null" {
-		if strings.HasPrefix(req.Method, "notifications/") {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-	}
-
 	sessionID := r.Header.Get("Mcp-Session-Id")
 	if req.Method == "initialize" {
 		sessionID = newRandomToken(16)
@@ -561,6 +553,14 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 	g.sessions[sessionID] = sess
 	g.mu.Unlock()
 	w.Header().Set("Mcp-Session-Id", sessionID)
+
+	// Notification (无 ID) 必须在 Session 校验通过后才返回 202 Accepted
+	if len(req.ID) == 0 || string(req.ID) == "null" {
+		if strings.HasPrefix(req.Method, "notifications/") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+	}
 
 	switch req.Method {
 	case "ping":
