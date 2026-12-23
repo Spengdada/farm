@@ -266,8 +266,10 @@ func TestOAuthCrossMatrixAndRevocationAndTwoLeg4G(t *testing.T) {
 		t.Fatalf("revoked grant still allowed access! got: %s", out)
 	}
 
-	// 验证 4G 两段流量口径：Range 请求 4 字节，文件 20 字节 → w2h=20, h2c=4
-	dlOut := call(tokA, sidA, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html"}}}`)
+	// 验证 4G 两段流量口径：Range 请求 4 字节，文件 22 字节 → w2h=22, h2c=4
+	// 保守预占按 max_size=32 检查，因此把测试日配额设为 32
+	gw.opt.MeteredDailyBytes = 32
+	dlOut := call(tokA, sidA, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html","max_size":32}}}`)
 	var dlRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`

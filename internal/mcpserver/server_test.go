@@ -253,7 +253,10 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 	}
 
 	// 4. 多段 Range 下载会话 + HEAD 不扣流量
-	_, _, dlOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html"}}}`)
+	// 注意：WorkspaceCall(WsReadFile) 每次读取完整文件，因此 4G 节点按 max_size 保守预占、
+	// 并按实际 Agent→Hub（w2h=22B）结算。此处调大测试配额至 48B、max_size=24B 以覆盖预占与拦截。
+	gw.opt.MeteredDailyBytes = 48
+	_, _, dlOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html","max_size":24}}}`)
 	var dlRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`
@@ -278,7 +281,7 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 		t.Fatalf("HEAD should consume 0 bytes, got %d", used)
 	}
 
-	// 两次 Range 请求（各 4 字节）均成功，总计 8 字节 ≤ 12 字节日配额
+	// 两次 Range 请求（各向客户端发送 4 字节，但 Agent→Hub 各传 22 字节），总计 4G 用量 44 ≤ 48
 	for _, rng := range []string{"bytes=0-3", "bytes=4-7"} {
 		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/dl/"+dlTok, nil)
 		r.Header.Set("Range", rng)
@@ -289,11 +292,11 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 			t.Fatalf("range %s failed: %d len=%d", rng, rr.StatusCode, len(body))
 		}
 	}
-	if used, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey); used != 8 {
-		t.Fatalf("expected accurate metered usage 8 bytes, got %d", used)
+	if used, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey); used != 44 {
+		t.Fatalf("expected accurate metered w2h usage 44 bytes, got %d", used)
 	}
 
-	// 第三次 Range 请求 6 字节（8+6=14 > 12）应被 4G 配额拦截
+	// 第三次 Range 请求（预占 max_size=24，44+24=68 > 48）应被 4G 配额在读取前直接拦截
 	r3, _ := http.NewRequest(http.MethodGet, ts.URL+"/dl/"+dlTok, nil)
 	r3.Header.Set("Range", "bytes=0-5")
 	rr3, _ := http.DefaultClient.Do(r3)

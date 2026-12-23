@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spengdada/farm/internal/protocol"
 	"github.com/spengdada/farm/internal/storage"
 )
 
@@ -218,7 +219,7 @@ func TestDownloadMaxUsesAndMaxBytesAtomicReservation(t *testing.T) {
 		MaxSize:      1024,
 		ExpiresAt:    time.Now().Add(time.Minute),
 		MaxUses:      2,
-		MaxBytes:     1024,
+		MaxBytes:     2048,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +311,7 @@ func TestDownloadHeadDoesNotReadFileAndQuotaBlocksBeforeRead(t *testing.T) {
 		MaxSize:      1024,
 		ExpiresAt:    time.Now().Add(time.Minute),
 		MaxUses:      2,
-		MaxBytes:     1024,
+		MaxBytes:     2048,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -436,5 +437,176 @@ func TestCleanupExpiredOAuthRates(t *testing.T) {
 	}
 	if !hasActive {
 		t.Fatal("expected active oauthRate entry to remain")
+	}
+}
+
+type countingBackend struct {
+	*fakeBackend
+	calls atomic.Int32
+}
+
+func (c *countingBackend) WorkspaceCall(ctx context.Context, nodeID string, req protocol.WorkspaceRequest) (protocol.WorkspaceResponse, error) {
+	c.calls.Add(1)
+	return c.fakeBackend.WorkspaceCall(ctx, nodeID, req)
+}
+
+func TestDownloadGetPreReservesAndZeroWorkspaceCallsOnQuotaExceeded(t *testing.T) {
+	gw, ts, fb := newTestGateway(t)
+	cb := &countingBackend{fakeBackend: fb}
+	gw.backend = cb
+	fb.files["secret.txt"] = "0123456789" // 10 bytes
+
+	// 普通 GET（无 Range），max_size=100 > MeteredDailyBytes(12)
+	// 必须在调用 WorkspaceCall 之前直接返回 429，calls 必须为 0。
+	tok := "dl-get-prereserve"
+	if err := gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tok),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "lte1",
+		WorkspaceID:  "totry_front",
+		Operation:    "download",
+		RelativePath: "secret.txt",
+		MaxSize:      100,
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      3,
+		MaxBytes:     1024,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Get(ts.URL + "/dl/" + tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on ordinary GET when conservative max_size exceeds quota, got %d", resp.StatusCode)
+	}
+	if cb.calls.Load() != 0 {
+		t.Fatalf("expected 0 WorkspaceCall invocations when quota insufficient, got %d", cb.calls.Load())
+	}
+	// 使用次数与字节额度都应退回
+	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.UsedCount != 0 || c.UsedBytes != 0 {
+		t.Fatalf("expected cap fully released, got used_count=%d used_bytes=%d", c.UsedCount, c.UsedBytes)
+	}
+}
+
+func TestDownloadRangeChargesFullW2HAndSeparateH2C(t *testing.T) {
+	gw, ts, fb := newTestGateway(t)
+	gw.opt.MeteredDailyBytes = 2 << 20
+	gw.opt.MeteredMonthlyBytes = 10 << 20
+	fullSize := 1 << 20 // 1 MiB
+	rangeSize := 64 << 10
+	fb.files["large.bin"] = strings.Repeat("A", fullSize)
+
+	tok := "dl-range-leg"
+	if err := gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tok),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "lte1",
+		WorkspaceID:  "totry_front",
+		Operation:    "download",
+		RelativePath: "large.bin",
+		MaxSize:      int64(fullSize),
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      3,
+		MaxBytes:     int64(fullSize * 2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/dl/"+tok, nil)
+	req.Header.Set("Range", "bytes=0-65535")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", resp.StatusCode)
+	}
+
+	dayKey := time.Now().UTC().Format("2006-01-02")
+	mainUsed, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey)
+	w2h, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey+":w2h")
+	h2c, _ := gw.store.GetTransferBytes(context.Background(), "lte1", dayKey+":h2c")
+	if mainUsed != int64(fullSize) || w2h != int64(fullSize) || h2c != int64(rangeSize) {
+		t.Fatalf("expected main=%d w2h=%d h2c=%d, got main=%d w2h=%d h2c=%d",
+			fullSize, fullSize, rangeSize, mainUsed, w2h, h2c)
+	}
+
+	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.UsedBytes != int64(rangeSize) {
+		t.Fatalf("expected client UsedBytes=%d, got %d", rangeSize, c.UsedBytes)
+	}
+}
+
+func TestDownloadMaxSizeEnforced(t *testing.T) {
+	gw, ts, fb := newTestGateway(t)
+	gw.opt.MeteredDailyBytes = 1024
+	fb.files["oversized.bin"] = strings.Repeat("X", 50)
+
+	tok := "dl-maxsize"
+	if err := gw.store.SaveMCPFileCap(context.Background(), storage.MCPFileCapability{
+		TokenHash:    storage.HashMCPToken(tok),
+		ClientID:     "client-test",
+		UserID:       "admin",
+		NodeID:       "jiangning",
+		WorkspaceID:  "totry_front",
+		Operation:    "download",
+		RelativePath: "oversized.bin",
+		MaxSize:      20, // 实际文件 50 > 20
+		ExpiresAt:    time.Now().Add(time.Minute),
+		MaxUses:      2,
+		MaxBytes:     1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Get(ts.URL + "/dl/" + tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 when file exceeds MaxSize, got %d", resp.StatusCode)
+	}
+	c, err := gw.store.GetMCPFileCap(context.Background(), storage.HashMCPToken(tok), "download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.UsedBytes != 0 {
+		t.Fatalf("expected client UsedBytes released to 0 on MaxSize rejection, got %d", c.UsedBytes)
+	}
+}
+
+func TestByteReservationSingleTransition(t *testing.T) {
+	var calls int
+	var r byteReservation
+	r.reserve(100, func(reserved, actual int64) { calls++ })
+	r.commit(40)
+	r.commit(40)
+	r.release()
+	if calls != 1 {
+		t.Fatalf("expected exactly 1 state transition callback, got %d", calls)
+	}
+
+	var calls2 int
+	var r2 byteReservation
+	r2.reserve(100, func(reserved, actual int64) { calls2++ })
+	r2.release()
+	r2.release()
+	r2.commit(10)
+	if calls2 != 1 {
+		t.Fatalf("expected exactly 1 state transition callback for release path, got %d", calls2)
 	}
 }
