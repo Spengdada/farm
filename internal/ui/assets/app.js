@@ -3251,18 +3251,30 @@ function bindMCP() {
   const grantAdd = document.getElementById('mcp-grant-add');
   if (grantAdd) grantAdd.addEventListener('click', async () => {
     const client_id = (document.getElementById('mcp-grant-client')?.value || '').trim();
-    const node_id = (document.getElementById('mcp-grant-node')?.value || '').trim();
-    const workspace_id = (document.getElementById('mcp-grant-ws')?.value || '').trim();
+    const workspace_id = (document.getElementById('mcp-grant-ws')?.value || '*').trim() || '*';
     const scope = (document.getElementById('mcp-grant-scope')?.value || '').trim();
-    if (!client_id || !node_id || !workspace_id || !scope) {
-      toast('请填写客户端、节点 ID、工作区 ID 和 Scope');
+    const node_ids = Array.from(document.querySelectorAll('#mcp-grant-nodes input[type=checkbox]:checked')).map(el => el.value);
+    if (!client_id || !node_ids.length || !scope) {
+      toast('请选择客户端、至少一个节点并填写 Scope');
       return;
     }
     try {
-      await api('POST', '/api/mcp/grants', { client_id, user_id: 'admin', node_id, workspace_id, scope });
-      toast('已添加授权');
+      for (const node_id of node_ids) {
+        await api('POST', '/api/mcp/grants', { client_id, user_id: 'admin', node_id, workspace_id, scope });
+      }
+      toast(`已为 ${node_ids.length} 个节点添加授权`);
       await loadMCP();
     } catch (e) { toast('添加授权失败：' + e.message); }
+  });
+  const grantRO = document.getElementById('mcp-grant-ro');
+  if (grantRO) grantRO.addEventListener('click', () => {
+    const el = document.getElementById('mcp-grant-scope');
+    if (el) el.value = 'nodes:read workspace:read files:read files:search git:read';
+  });
+  const grantAll = document.getElementById('mcp-grant-all');
+  if (grantAll) grantAll.addEventListener('click', () => {
+    const el = document.getElementById('mcp-grant-scope');
+    if (el) el.value = 'nodes:read workspace:read files:read files:search git:read files:write git:write tasks:run files:upload files:download';
   });
 }
 
@@ -3387,6 +3399,37 @@ function renderMCPGrants() {
     sel.innerHTML = opts.join('');
     if (cur) sel.value = cur;
     else if ((mcpState.clients || []).length === 1) sel.value = mcpState.clients[0].client_id;
+  }
+  const nodesWrap = document.getElementById('mcp-grant-nodes');
+  if (nodesWrap) {
+    const prevChecked = new Set(Array.from(nodesWrap.querySelectorAll('input:checked')).map(el => el.value));
+    const fleet = Array.isArray(state?.nodes) ? state.nodes : [];
+    const chips = [
+      `<label class="mcp-node-chip"><input type="checkbox" value="*" ${prevChecked.has('*') ? 'checked' : ''}><span>全部节点</span><small>*</small></label>`,
+    ].concat(fleet.map(n => {
+      const id = n.node_id || n.id || '';
+      const name = n.alias || id;
+      return `<label class="mcp-node-chip"><input type="checkbox" value="${mcpEsc(id)}" ${prevChecked.has(id) ? 'checked' : ''}><span>${mcpEsc(name)}</span><small>${mcpEsc(id)}</small></label>`;
+    }));
+    nodesWrap.innerHTML = chips.join('');
+    nodesWrap.querySelectorAll('input[type=checkbox]').forEach(cb => {
+      cb.addEventListener('change', () => {
+        if (cb.value === '*' && cb.checked) {
+          nodesWrap.querySelectorAll('input[type=checkbox]').forEach(o => { if (o.value !== '*') o.checked = false; });
+        } else if (cb.value !== '*' && cb.checked) {
+          const allCb = nodesWrap.querySelector('input[value="*"]');
+          if (allCb) allCb.checked = false;
+        }
+      });
+    });
+  }
+  const wsList = document.getElementById('mcp-grant-ws-list');
+  if (wsList) {
+    const seen = new Set(['*']);
+    Object.values(mcpState.workspaces || {}).forEach(arr => {
+      (Array.isArray(arr) ? arr : []).forEach(w => { if (w?.workspace_id) seen.add(w.workspace_id); });
+    });
+    wsList.innerHTML = Array.from(seen).map(v => `<option value="${mcpEsc(v)}"></option>`).join('');
   }
   const body = document.getElementById('mcp-grants-body');
   if (!body) return;

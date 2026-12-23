@@ -2915,15 +2915,30 @@ a { color: var(--accent); text-decoration: none; }
 .mcp-act-group { display: flex; gap: 6px; justify-content: flex-end; }
 .mcp-sub { font-size: .7rem; color: var(--muted); margin-top: 2px; font-family: var(--mono, ui-monospace, monospace); }
 .mcp-empty { text-align: center; color: var(--muted); padding: 22px 12px; font-size: .8rem; }
-.mcp-grant-form {
-  display: grid;
-  grid-template-columns: 1.2fr .9fr .9fr 1.8fr auto;
-  gap: 8px;
+.mcp-grant-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
   margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.mcp-grant-row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr auto;
+  gap: 8px;
   align-items: center;
 }
-.mcp-grant-form select,
-.mcp-grant-form input {
+.mcp-grant-scope-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+}
+.mcp-grant-panel select,
+.mcp-grant-panel input {
   height: 34px;
   padding: 0 10px;
   border-radius: 9px;
@@ -2933,6 +2948,29 @@ a { color: var(--accent); text-decoration: none; }
   font-size: .78rem;
   min-width: 0;
 }
+.mcp-grant-nodes-wrap { display: flex; flex-direction: column; gap: 6px; }
+.mcp-grant-label { font-size: .72rem; color: var(--muted); font-weight: 600; }
+.mcp-grant-nodes { display: flex; flex-wrap: wrap; gap: 6px; }
+.mcp-node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: .76rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  transition: background .12s, border-color .12s;
+}
+.mcp-node-chip:hover { border-color: var(--border-strong); }
+.mcp-node-chip input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.mcp-node-chip:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 500; }
+.mcp-node-chip small { font-family: var(--mono); font-size: .68rem; color: var(--muted); }
+.mcp-grant-tip { font-size: .72rem; color: var(--muted); line-height: 1.45; }
+.mcp-grant-tip code { background: var(--surface-3); padding: 1px 5px; border-radius: 5px; font-size: .7rem; }
 .mcp-ws-list { display: flex; flex-direction: column; gap: 10px; }
 .mcp-ws-group {
   border: 1px solid var(--border);

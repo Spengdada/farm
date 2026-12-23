@@ -584,12 +584,23 @@
 
             <!-- 授权 -->
             <div class="mcp-pane" data-mcp-pane="grants" hidden>
-              <div class="mcp-grant-form">
-                <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
-                <input id="mcp-grant-node" type="text" placeholder="节点 ID（如 pc1 或 *）">
-                <input id="mcp-grant-ws" type="text" placeholder="工作区 ID（如 * ）">
-                <input id="mcp-grant-scope" type="text" value="nodes:read workspace:read files:read files:search git:read" placeholder="Scope（空格分隔）">
-                <button class="btn sm primary" id="mcp-grant-add" type="button">添加授权</button>
+              <div class="mcp-grant-panel">
+                <div class="mcp-grant-row">
+                  <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
+                  <input id="mcp-grant-ws" type="text" list="mcp-grant-ws-list" value="*" placeholder="工作区 ID（* 表示全部）">
+                  <datalist id="mcp-grant-ws-list"><option value="*"></option></datalist>
+                  <button class="btn sm primary" id="mcp-grant-add" type="button">添加授权</button>
+                </div>
+                <div class="mcp-grant-nodes-wrap">
+                  <span class="mcp-grant-label">目标节点（可多选）</span>
+                  <div id="mcp-grant-nodes" class="mcp-grant-nodes"></div>
+                </div>
+                <div class="mcp-grant-scope-row">
+                  <input id="mcp-grant-scope" type="text" value="nodes:read workspace:read files:read files:search git:read" placeholder="Scope（空格分隔）">
+                  <button class="btn sm" id="mcp-grant-ro" type="button">仅只读</button>
+                  <button class="btn sm" id="mcp-grant-all" type="button">全权限</button>
+                </div>
+                <div class="mcp-grant-tip">「工作区 ID」是各台机器 <code>workspaces.yaml</code> 里登记的项目目录白名单 ID；只读看节点或还没登记项目时填 <code>*</code> 即可。</div>
               </div>
               <div class="table-wrap mcp-table-wrap">
                 <table class="mcp-table">
