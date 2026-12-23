@@ -3294,12 +3294,17 @@ async function loadMCP() {
   const badge = document.getElementById('mcp-badge');
   if (!badge) return;
   try {
-    const [st, cl, gr, ws] = await Promise.all([
+    const reqs = [
       api('GET', '/api/mcp/status'),
       api('GET', '/api/mcp/clients'),
       api('GET', '/api/mcp/grants'),
       api('GET', '/api/mcp/workspaces'),
-    ]);
+    ];
+    if (!state.overview?.nodes?.length) {
+      reqs.push(api('GET', '/api/overview').catch(() => null));
+    }
+    const [st, cl, gr, ws, ov] = await Promise.all(reqs);
+    if (ov && Array.isArray(ov.nodes)) state.overview = ov;
     mcpState.status = st;
     mcpState.clients = cl?.clients || [];
     mcpState.grants = gr?.grants || [];
@@ -3403,13 +3408,20 @@ function renderMCPGrants() {
   const nodesWrap = document.getElementById('mcp-grant-nodes');
   if (nodesWrap) {
     const prevChecked = new Set(Array.from(nodesWrap.querySelectorAll('input:checked')).map(el => el.value));
-    const fleet = Array.isArray(state?.nodes) ? state.nodes : [];
+    const fleet = Array.isArray(state.overview?.nodes) ? [...state.overview.nodes] : [];
+    fleet.sort((a, b) => {
+      const ao = a.conn_status === 'ONLINE' ? 0 : 1;
+      const bo = b.conn_status === 'ONLINE' ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      return String(a.alias || a.node_id || '').localeCompare(String(b.alias || b.node_id || ''), 'zh-CN');
+    });
     const chips = [
       `<label class="mcp-node-chip"><input type="checkbox" value="*" ${prevChecked.has('*') ? 'checked' : ''}><span>全部节点</span><small>*</small></label>`,
     ].concat(fleet.map(n => {
       const id = n.node_id || n.id || '';
       const name = n.alias || id;
-      return `<label class="mcp-node-chip"><input type="checkbox" value="${mcpEsc(id)}" ${prevChecked.has(id) ? 'checked' : ''}><span>${mcpEsc(name)}</span><small>${mcpEsc(id)}</small></label>`;
+      const dotCls = n.conn_status === 'ONLINE' && !n.stale ? 'on' : (n.stale ? 'warn' : 'off');
+      return `<label class="mcp-node-chip" title="${mcpEsc(name)} (${mcpEsc(id)})"><input type="checkbox" value="${mcpEsc(id)}" ${prevChecked.has(id) ? 'checked' : ''}><i class="mcp-node-dot ${dotCls}" aria-hidden="true"></i><span>${mcpEsc(name)}</span>${name !== id ? `<small>${mcpEsc(id)}</small>` : ''}</label>`;
     }));
     nodesWrap.innerHTML = chips.join('');
     nodesWrap.querySelectorAll('input[type=checkbox]').forEach(cb => {
@@ -3423,13 +3435,21 @@ function renderMCPGrants() {
       });
     });
   }
+  const wsInput = document.getElementById('mcp-grant-ws');
   const wsList = document.getElementById('mcp-grant-ws-list');
   if (wsList) {
-    const seen = new Set(['*']);
+    const seen = new Set();
     Object.values(mcpState.workspaces || {}).forEach(arr => {
       (Array.isArray(arr) ? arr : []).forEach(w => { if (w?.workspace_id) seen.add(w.workspace_id); });
     });
-    wsList.innerHTML = Array.from(seen).map(v => `<option value="${mcpEsc(v)}"></option>`).join('');
+    const opts = Array.from(seen);
+    wsList.innerHTML = opts.length
+      ? ['<option value="*"></option>'].concat(opts.map(v => `<option value="${mcpEsc(v)}"></option>`)).join('')
+      : '';
+    if (wsInput) {
+      if (opts.length) wsInput.setAttribute('list', 'mcp-grant-ws-list');
+      else wsInput.removeAttribute('list');
+    }
   }
   const body = document.getElementById('mcp-grants-body');
   if (!body) return;
@@ -3438,11 +3458,15 @@ function renderMCPGrants() {
     body.innerHTML = '<tr><td colspan="5" class="mcp-empty">暂无授权记录（默认零权限，请先在上方添加授权）</td></tr>';
     return;
   }
+  const clientMap = new Map((mcpState.clients || []).map(c => [c.client_id, c.client_name || 'MCP Client']));
+  const nodeMap = new Map((state.overview?.nodes || []).map(n => [n.node_id, n.alias || n.node_id]));
   body.innerHTML = list.map(g => {
     const scopes = String(g.scope || '').split(/\s+/).filter(Boolean).map(s => `<span class="badge info">${mcpEsc(s)}</span>`).join(' ');
+    const cname = clientMap.get(g.client_id);
+    const nLabel = g.node_id === '*' ? '全部节点' : (nodeMap.get(g.node_id) || '');
     return `<tr>
-      <td><div class="mcp-sub">${mcpEsc(g.client_id)}</div></td>
-      <td><span class="badge mute">${mcpEsc(g.node_id)}</span></td>
+      <td>${cname ? `<div class="mcp-cell-title">${mcpEsc(cname)}</div>` : ''}<div class="mcp-sub">${mcpEsc(g.client_id)}</div></td>
+      <td><span class="badge mute">${mcpEsc(nLabel && nLabel !== g.node_id ? `${nLabel} · ${g.node_id}` : g.node_id)}</span></td>
       <td><code>${mcpEsc(g.workspace_id)}</code></td>
       <td><div class="mcp-ws-tags">${scopes}</div></td>
       <td class="mcp-col-act"><button class="btn sm" data-mcp-grant-del="${mcpEsc(g.id)}">撤销</button></td>

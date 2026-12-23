@@ -586,21 +586,31 @@
             <div class="mcp-pane" data-mcp-pane="grants" hidden>
               <div class="mcp-grant-panel">
                 <div class="mcp-grant-row">
-                  <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
-                  <input id="mcp-grant-ws" type="text" list="mcp-grant-ws-list" value="*" placeholder="工作区 ID（* 表示全部）">
-                  <datalist id="mcp-grant-ws-list"><option value="*"></option></datalist>
-                  <button class="btn sm primary" id="mcp-grant-add" type="button">添加授权</button>
+                  <label class="mcp-field">
+                    <span class="mcp-grant-label">客户端</span>
+                    <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
+                  </label>
+                  <label class="mcp-field">
+                    <span class="mcp-grant-label">工作区 ID <small class="mcp-label-hint">workspaces.yaml 白名单，* 为全部</small></span>
+                    <input id="mcp-grant-ws" type="text" value="*" placeholder="* 表示全部工作区" autocomplete="off">
+                    <datalist id="mcp-grant-ws-list"></datalist>
+                  </label>
+                  <button class="btn sm primary mcp-grant-submit" id="mcp-grant-add" type="button">添加授权</button>
                 </div>
                 <div class="mcp-grant-nodes-wrap">
-                  <span class="mcp-grant-label">目标节点（可多选）</span>
+                  <span class="mcp-grant-label">目标节点 <small class="mcp-label-hint">可多选</small></span>
                   <div id="mcp-grant-nodes" class="mcp-grant-nodes"></div>
                 </div>
                 <div class="mcp-grant-scope-row">
-                  <input id="mcp-grant-scope" type="text" value="nodes:read workspace:read files:read files:search git:read" placeholder="Scope（空格分隔）">
-                  <button class="btn sm" id="mcp-grant-ro" type="button">仅只读</button>
-                  <button class="btn sm" id="mcp-grant-all" type="button">全权限</button>
+                  <label class="mcp-field mcp-field-grow">
+                    <span class="mcp-grant-label">权限 Scope <small class="mcp-label-hint">空格分隔</small></span>
+                    <input id="mcp-grant-scope" type="text" value="nodes:read workspace:read files:read files:search git:read" placeholder="Scope（空格分隔）">
+                  </label>
+                  <div class="mcp-scope-presets">
+                    <button class="btn sm" id="mcp-grant-ro" type="button">仅只读</button>
+                    <button class="btn sm" id="mcp-grant-all" type="button">全权限</button>
+                  </div>
                 </div>
-                <div class="mcp-grant-tip">「工作区 ID」是各台机器 <code>workspaces.yaml</code> 里登记的项目目录白名单 ID；只读看节点或还没登记项目时填 <code>*</code> 即可。</div>
               </div>
               <div class="table-wrap mcp-table-wrap">
                 <table class="mcp-table">
