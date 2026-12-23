@@ -591,7 +591,14 @@
                     <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
                   </label>
                   <label class="mcp-field">
-                    <span class="mcp-grant-label">工作区 ID <small class="mcp-label-hint">workspaces.yaml 白名单，* 为全部</small></span>
+                    <span class="mcp-grant-label">授权身份</span>
+                    <select id="mcp-grant-user" aria-label="授权身份" title="用管理员密码登录 OAuth 选 operator；用 AdminToken 登录选 admin">
+                      <option value="operator" selected>operator</option>
+                      <option value="admin">admin</option>
+                    </select>
+                  </label>
+                  <label class="mcp-field">
+                    <span class="mcp-grant-label">工作区 ID <small class="mcp-label-hint">未登记填 *</small></span>
                     <input id="mcp-grant-ws" type="text" value="*" placeholder="* 表示全部工作区" autocomplete="off">
                     <datalist id="mcp-grant-ws-list"></datalist>
                   </label>

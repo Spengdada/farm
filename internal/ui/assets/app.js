@@ -3251,6 +3251,7 @@ function bindMCP() {
   const grantAdd = document.getElementById('mcp-grant-add');
   if (grantAdd) grantAdd.addEventListener('click', async () => {
     const client_id = (document.getElementById('mcp-grant-client')?.value || '').trim();
+    const user_id = (document.getElementById('mcp-grant-user')?.value || 'operator').trim() || 'operator';
     const workspace_id = (document.getElementById('mcp-grant-ws')?.value || '*').trim() || '*';
     const scope = (document.getElementById('mcp-grant-scope')?.value || '').trim();
     const node_ids = Array.from(document.querySelectorAll('#mcp-grant-nodes input[type=checkbox]:checked')).map(el => el.value);
@@ -3260,7 +3261,7 @@ function bindMCP() {
     }
     try {
       for (const node_id of node_ids) {
-        await api('POST', '/api/mcp/grants', { client_id, user_id: 'admin', node_id, workspace_id, scope });
+        await api('POST', '/api/mcp/grants', { client_id, user_id, node_id, workspace_id, scope });
       }
       toast(`已为 ${node_ids.length} 个节点添加授权`);
       await loadMCP();
@@ -3465,7 +3466,7 @@ function renderMCPGrants() {
     const cname = clientMap.get(g.client_id);
     const nLabel = g.node_id === '*' ? '全部节点' : (nodeMap.get(g.node_id) || '');
     return `<tr>
-      <td>${cname ? `<div class="mcp-cell-title">${mcpEsc(cname)}</div>` : ''}<div class="mcp-sub">${mcpEsc(g.client_id)}</div></td>
+      <td>${cname ? `<div class="mcp-cell-title">${mcpEsc(cname)}${g.user_id ? ` <span class="badge mute">${mcpEsc(g.user_id)}</span>` : ''}</div>` : ''}<div class="mcp-sub">${mcpEsc(g.client_id)}${!cname && g.user_id ? ' · ' + mcpEsc(g.user_id) : ''}</div></td>
       <td><span class="badge mute">${mcpEsc(nLabel && nLabel !== g.node_id ? `${nLabel} · ${g.node_id}` : g.node_id)}</span></td>
       <td><code>${mcpEsc(g.workspace_id)}</code></td>
       <td><div class="mcp-ws-tags">${scopes}</div></td>

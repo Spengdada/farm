@@ -2929,7 +2929,7 @@ a { color: var(--accent); text-decoration: none; }
 }
 .mcp-grant-row {
   display: grid;
-  grid-template-columns: minmax(180px, 1.3fr) minmax(150px, 1fr) auto;
+  grid-template-columns: minmax(170px, 1.3fr) 112px minmax(120px, .8fr) auto;
   gap: 8px;
   align-items: end;
 }
