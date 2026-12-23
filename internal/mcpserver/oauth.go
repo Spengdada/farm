@@ -440,38 +440,16 @@ func (g *Gateway) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	oldHash := storage.HashMCPToken(raw)
+	tokHash := storage.HashMCPToken(raw)
 	accessRaw := "fma_" + newRandomToken(24)
-	refreshRaw := "fmr_" + newRandomToken(24)
 	now := time.Now()
 
-	oldTok, err := g.store.RotateMCPRefreshToken(r.Context(), oldHash, storage.MCPToken{
+	// Persistent Linking：保持原 Refresh Token 不变，只签发新的 Access Token 并向后延长有效期。
+	tok, err := g.store.RefreshMCPTokenPersistent(r.Context(), tokHash, storage.MCPToken{
 		TokenHash: storage.HashMCPToken(accessRaw),
 		TokenType: "access",
 		ExpiresAt: now.Add(g.opt.AccessTokenTTL),
-	}, storage.MCPToken{
-		TokenHash: storage.HashMCPToken(refreshRaw),
-		TokenType: "refresh",
-		ExpiresAt: now.Add(g.opt.RefreshTokenTTL),
-	})
-	if errors.Is(err, storage.ErrTokenReused) {
-		cid := ""
-		uid := ""
-		if oldTok != nil {
-			cid = oldTok.ClientID
-			uid = oldTok.UserID
-		}
-		g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
-			UserID:    uid,
-			ClientID:  cid,
-			ToolName:  "oauth",
-			Operation: "refresh_reuse",
-			Result:    "denied",
-			ErrorCode: "token_reused",
-		})
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "检测到旧令牌重放，已撤销会话"})
-		return
-	}
+	}, now.Add(g.opt.RefreshTokenTTL))
 	if err != nil {
 		g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
 			ToolName:  "oauth",
@@ -479,12 +457,12 @@ func (g *Gateway) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 			Result:    "denied",
 			ErrorCode: "invalid_grant",
 		})
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "refresh_token 无效或已过期"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "refresh_token 无效、已撤销或已过期"})
 		return
 	}
 	g.store.AddMCPAudit(r.Context(), storage.MCPAuditLog{
-		UserID:    oldTok.UserID,
-		ClientID:  oldTok.ClientID,
+		UserID:    tok.UserID,
+		ClientID:  tok.ClientID,
 		ToolName:  "oauth",
 		Operation: "refresh",
 		Result:    "ok",
@@ -494,8 +472,8 @@ func (g *Gateway) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 		"access_token":  accessRaw,
 		"token_type":    "Bearer",
 		"expires_in":    int(g.opt.AccessTokenTTL.Seconds()),
-		"refresh_token": refreshRaw,
-		"scope":         oldTok.Scope,
+		"refresh_token": raw,
+		"scope":         tok.Scope,
 	})
 }
 

@@ -346,7 +346,7 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 		t.Fatalf("upload failed: %d", ulR.StatusCode)
 	}
 
-	// 7. Refresh Token 并发刷新：10 并发最多 1 个成功
+	// 7. Refresh Token 持久化刷新（Google Persistent Linking）：并发刷新均成功且保持原 refresh_token
 	var okCount atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
@@ -360,15 +360,20 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 			if err != nil {
 				return
 			}
+			var out struct {
+				AccessToken  string `json:"access_token"`
+				RefreshToken string `json:"refresh_token"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&out)
 			_ = r.Body.Close()
-			if r.StatusCode == http.StatusOK {
+			if r.StatusCode == http.StatusOK && out.AccessToken != "" && out.RefreshToken == refreshTok {
 				okCount.Add(1)
 			}
 		}()
 	}
 	wg.Wait()
-	if okCount.Load() > 1 {
-		t.Fatalf("concurrent refresh race! %d requests succeeded with the same refresh token", okCount.Load())
+	if okCount.Load() != 10 {
+		t.Fatalf("expected all 10 persistent refreshes to succeed with same refresh_token, got %d", okCount.Load())
 	}
 
 	// 8. OAuth 注册接口限流返回 429

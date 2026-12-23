@@ -421,6 +421,69 @@ VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
 	return oldTok, nil
 }
 
+// RefreshMCPTokenPersistent 在单个 SQLite 事务内原子校验并延长原 Refresh Token 有效期，
+// 只签发新的 Access Token（兼容 Google Persistent Linking，不轮换、不将正常重复刷新视为重放）。
+func (s *Store) RefreshMCPTokenPersistent(ctx context.Context, tokenHash string, newAccess MCPToken, newRefreshExp time.Time) (*MCPToken, error) {
+	now := time.Now().Unix()
+	var out *MCPToken
+	err := s.write(ctx, func(ctx context.Context, db *sql.DB) error {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		var t MCPToken
+		var exp, rev, ca int64
+		err = tx.QueryRowContext(ctx, `
+SELECT id, token_hash, token_type, client_id, user_id, scope, expires_at, revoked_at, created_at, rotated_from
+FROM mcp_tokens WHERE token_hash=?`, tokenHash).
+			Scan(&t.ID, &t.TokenHash, &t.TokenType, &t.ClientID, &t.UserID, &t.Scope, &exp, &rev, &ca, &t.RotatedFrom)
+		if errors.Is(err, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			return ErrNotFound
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if t.TokenType != "refresh" || rev > 0 || exp < now {
+			_ = tx.Rollback()
+			return ErrNotFound
+		}
+		// 校验客户端未禁用
+		var dis int
+		if err := tx.QueryRowContext(ctx, `SELECT disabled FROM mcp_clients WHERE client_id=?`, t.ClientID).Scan(&dis); err != nil || dis != 0 {
+			_ = tx.Rollback()
+			return ErrNotFound
+		}
+		// 原子延长原 Refresh Token 有效期（仅未撤销的 refresh token 可延长）
+		res, err := tx.ExecContext(ctx, `UPDATE mcp_tokens SET expires_at=? WHERE id=? AND revoked_at=0`, newRefreshExp.Unix(), t.ID)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if aff, _ := res.RowsAffected(); aff != 1 {
+			_ = tx.Rollback()
+			return ErrNotFound
+		}
+		// 仅签发新的 Access Token
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO mcp_tokens (token_hash, token_type, client_id, user_id, scope, expires_at, revoked_at, created_at, rotated_from)
+VALUES (?, ?, ?, ?, ?, ?, 0, ?, '')`,
+			newAccess.TokenHash, "access", t.ClientID, t.UserID, t.Scope, newAccess.ExpiresAt.Unix(), now); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		t.ExpiresAt = newRefreshExp
+		t.CreatedAt = time.Unix(ca, 0)
+		out = &t
+		return nil
+	})
+	return out, err
+}
+
 // ---------------------------------------------------------------------------
 // Grants
 // ---------------------------------------------------------------------------

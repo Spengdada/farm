@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -15,10 +16,42 @@ import (
 	"github.com/spengdada/farm/internal/storage"
 )
 
+type toolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool `json:"openWorldHint,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func readOnlyAnno() *toolAnnotations {
+	return &toolAnnotations{
+		ReadOnlyHint:    boolPtr(true),
+		DestructiveHint: boolPtr(false),
+		IdempotentHint:  boolPtr(true),
+	}
+}
+
+func destructiveAnno() *toolAnnotations {
+	return &toolAnnotations{
+		ReadOnlyHint:    boolPtr(false),
+		DestructiveHint: boolPtr(true),
+	}
+}
+
+func buildCheckAnno() *toolAnnotations {
+	return &toolAnnotations{
+		ReadOnlyHint:    boolPtr(false),
+		DestructiveHint: boolPtr(false),
+	}
+}
+
 type toolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema map[string]any   `json:"inputSchema"`
+	Annotations *toolAnnotations `json:"annotations,omitempty"`
 }
 
 func objSchema(props map[string]any, required ...string) map[string]any {
@@ -50,6 +83,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 			Name:        "farm_list_nodes",
 			Description: "查询当前有权限访问的 Farm 节点（仅返回必要非敏感字段）",
 			InputSchema: objSchema(map[string]any{}),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_list_workspaces",
@@ -57,6 +91,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 			InputSchema: objSchema(map[string]any{
 				"node_id": strProp("目标节点 ID"),
 			}, "node_id"),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_list_files",
@@ -70,6 +105,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"page":         intProp("页码（从 1 开始）"),
 				"page_size":    intProp("每页数量（默认 100，上限 500）"),
 			}, "node_id", "workspace_id"),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_read_file",
@@ -81,6 +117,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"start_line":   intProp("起始行号（从 1 开始）"),
 				"end_line":     intProp("结束行号（含）"),
 			}, "node_id", "workspace_id", "path"),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_search_files",
@@ -94,6 +131,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"max_results":  intProp("最大返回条数（默认 50，上限 200）"),
 				"ignore_case":  boolProp("是否忽略大小写"),
 			}, "node_id", "workspace_id", "query"),
+			Annotations: readOnlyAnno(),
 		},
 		// Phase 2 (P1): Git、受控修改、预设检查
 		{
@@ -103,6 +141,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"node_id":      strProp("目标节点 ID"),
 				"workspace_id": strProp("已登记工作区 ID"),
 			}, "node_id", "workspace_id"),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_get_git_diff",
@@ -112,6 +151,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"workspace_id": strProp("已登记工作区 ID"),
 				"path":         strProp("可选相对文件路径"),
 			}, "node_id", "workspace_id"),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_apply_patch",
@@ -124,6 +164,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"dry_run":         boolProp("默认 true，仅校验不落盘"),
 				"expected_sha256": strProp("可选：读取时返回的 SHA-256，防止覆盖并发修改"),
 			}, "node_id", "workspace_id", "path", "patch"),
+			Annotations: destructiveAnno(),
 		},
 		{
 			Name:        "farm_write_file",
@@ -135,6 +176,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"content":         strProp("文件完整文本内容"),
 				"expected_sha256": strProp("可选：原有文件 SHA-256，防止覆盖并发修改"),
 			}, "node_id", "workspace_id", "path", "content"),
+			Annotations: destructiveAnno(),
 		},
 		{
 			Name:        "farm_run_check",
@@ -144,6 +186,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"workspace_id": strProp("已登记工作区 ID"),
 				"task":         strProp("预注册任务名称"),
 			}, "node_id", "workspace_id", "task"),
+			Annotations: buildCheckAnno(),
 		},
 		{
 			Name:        "farm_get_task_status",
@@ -151,6 +194,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 			InputSchema: objSchema(map[string]any{
 				"task_id": strProp("任务 ID"),
 			}, "task_id"),
+			Annotations: readOnlyAnno(),
 		},
 		// Phase 3 (P2): Transfer Gateway 短效下载/上传/预览链接
 		{
@@ -162,6 +206,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"path":         strProp("工作区内相对文件路径"),
 				"max_uses":     intProp("允许下载次数（默认 3，上限 10）"),
 			}, "node_id", "workspace_id", "path"),
+			Annotations: readOnlyAnno(),
 		},
 		{
 			Name:        "farm_create_upload_link",
@@ -172,6 +217,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"path":         strProp("目标相对文件路径"),
 				"max_size":     intProp("最大允许上传字节数"),
 			}, "node_id", "workspace_id", "path"),
+			Annotations: destructiveAnno(),
 		},
 		{
 			Name:        "farm_create_preview_link",
@@ -181,6 +227,7 @@ func (g *Gateway) allToolDefs() []toolDef {
 				"workspace_id": strProp("已登记工作区 ID"),
 				"path":         strProp("工作区内相对文件路径"),
 			}, "node_id", "workspace_id", "path"),
+			Annotations: readOnlyAnno(),
 		},
 	}
 }
@@ -253,7 +300,26 @@ func pathHash(p string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authContext, name string, args map[string]any) map[string]any {
+// MCP JSON-RPC 错误码（用于终止型错误：权限拒绝、资源耗尽、服务不可用、内部错误等）。
+const (
+	rpcErrServiceUnavailable = -32002 // 节点离线 / 请求超时 / 后端不可用
+	rpcErrPermissionDenied   = -32003 // Scope 不足 / 工作区授权不足
+	rpcErrResourceExhausted  = -32004 // 并发上限 / 限流 / 配额不足
+)
+
+func classifyRouteError(err error) *rpcError {
+	msg := err.Error()
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		strings.Contains(msg, "超时") || strings.Contains(msg, "取消") {
+		return &rpcError{Code: rpcErrServiceUnavailable, Message: "请求超时: " + redact.Text(msg)}
+	}
+	if strings.Contains(msg, "离线") || strings.Contains(msg, "断开") {
+		return &rpcError{Code: rpcErrServiceUnavailable, Message: redact.Text(msg)}
+	}
+	return &rpcError{Code: -32603, Message: "Hub 内部错误: " + redact.Text(msg)}
+}
+
+func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authContext, name string, args map[string]any) (map[string]any, *rpcError) {
 	start := time.Now()
 	reqID := newRandomToken(8)
 	nodeID := argStr(args, "node_id")
@@ -279,11 +345,11 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 	scope := toolRequiredScope(name)
 	if scope == "" {
 		audit("", "error", "unknown_tool")
-		return textResult("未知工具: "+name, true)
+		return nil, &rpcError{Code: -32602, Message: "未知工具: " + name}
 	}
 	if !auth.hasScope(scope) {
 		audit("", "denied", "missing_scope")
-		return textResult("权限不足：缺少 scope "+scope, true)
+		return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "权限不足：缺少 scope " + scope}
 	}
 
 	switch name {
@@ -291,7 +357,7 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 		nodes, err := g.backend.ListNodes(ctx)
 		if err != nil {
 			audit("list_nodes", "error", "backend_error")
-			return textResult(err.Error(), true)
+			return nil, classifyRouteError(err)
 		}
 		var out []map[string]any
 		for _, n := range nodes {
@@ -312,15 +378,15 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 			})
 		}
 		audit("list_nodes", "ok", "")
-		return textResult(map[string]any{"nodes": out}, false)
+		return textResult(map[string]any{"nodes": out}, false), nil
 
 	case "farm_list_workspaces":
 		if nodeID == "" {
-			return textResult("缺少 node_id", true)
+			return textResult("缺少 node_id", true), nil
 		}
 		if !auth.hasGrant(nodeID, "", "workspace:read") {
 			audit("list_workspaces", "denied", "grant_denied")
-			return textResult("无权访问节点 "+nodeID, true)
+			return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "无权访问节点 " + nodeID}
 		}
 		// 优先实时问 Worker，失败时回退到 Hello 同步缓存。
 		var list []protocol.WorkspaceSummary
@@ -359,32 +425,32 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 			filtered = append(filtered, item)
 		}
 		audit("list_workspaces", "ok", "")
-		return textResult(map[string]any{"node_id": nodeID, "workspaces": filtered}, false)
+		return textResult(map[string]any{"node_id": nodeID, "workspaces": filtered}, false), nil
 
 	case "farm_run_check":
 		if nodeID == "" || wsID == "" {
-			return textResult("缺少 node_id 或 workspace_id", true)
+			return textResult("缺少 node_id 或 workspace_id", true), nil
 		}
 		if !auth.hasGrant(nodeID, wsID, "tasks:run") {
 			audit("run_check", "denied", "grant_denied")
-			return textResult("无权在该工作区执行检查任务", true)
+			return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "无权在该工作区执行检查任务"}
 		}
 		taskName := argStr(args, "task")
 		if taskName == "" {
-			return textResult("缺少 task", true)
+			return textResult("缺少 task", true), nil
 		}
-		return g.startAsyncCheck(auth, nodeID, wsID, taskName, audit)
+		return g.startAsyncCheck(auth, nodeID, wsID, taskName, audit), nil
 
 	case "farm_get_task_status":
 		taskID := argStr(args, "task_id")
 		if taskID == "" {
-			return textResult("缺少 task_id", true)
+			return textResult("缺少 task_id", true), nil
 		}
 		// 优先查询异步 MCP 构建/检查任务
 		if at := g.getAsyncTask(taskID); at != nil {
 			if at.ClientID != auth.ClientID || at.UserID != auth.UserID {
 				audit("get_task_status", "denied", "grant_denied")
-				return textResult("无权查看该任务", true)
+				return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "无权查看该任务"}
 			}
 			audit("get_task_status", "ok", "")
 			return textResult(map[string]any{
@@ -396,16 +462,16 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 				"exit_code":    at.ExitCode,
 				"output":       redact.Text(at.Output),
 				"updated_at":   at.UpdatedAt.UTC().Format(time.RFC3339),
-			}, false)
+			}, false), nil
 		}
 		j, err := g.backend.GetJob(ctx, taskID)
 		if err != nil {
 			audit("get_task_status", "error", "not_found")
-			return textResult("任务不存在或查询失败: "+err.Error(), true)
+			return textResult("任务不存在或查询失败: "+err.Error(), true), nil
 		}
 		if !auth.hasGrant(j.TargetNode, "", "tasks:run") {
 			audit("get_task_status", "denied", "grant_denied")
-			return textResult("无权查看该任务", true)
+			return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "无权查看该任务"}
 		}
 		audit("get_task_status", "ok", "")
 		return textResult(map[string]any{
@@ -416,28 +482,28 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 			"term_reason": j.TermReason,
 			"summary":     redact.Text(j.Summary),
 			"updated_at":  j.UpdatedAt.UTC().Format(time.RFC3339),
-		}, false)
+		}, false), nil
 
 	case "farm_create_download_link":
-		return g.createFileLinkTool(r, auth, "download", nodeID, wsID, relPath, args, audit)
+		return g.createFileLinkTool(r, auth, "download", nodeID, wsID, relPath, args, audit), nil
 	case "farm_create_upload_link":
-		return g.createFileLinkTool(r, auth, "upload", nodeID, wsID, relPath, args, audit)
+		return g.createFileLinkTool(r, auth, "upload", nodeID, wsID, relPath, args, audit), nil
 	case "farm_create_preview_link":
-		return g.createFileLinkTool(r, auth, "preview", nodeID, wsID, relPath, args, audit)
+		return g.createFileLinkTool(r, auth, "preview", nodeID, wsID, relPath, args, audit), nil
 	}
 
 	// 其余工具统一走结构化 WorkspaceRequest 路由至 Worker。
 	if nodeID == "" || wsID == "" {
-		return textResult("缺少 node_id 或 workspace_id", true)
+		return textResult("缺少 node_id 或 workspace_id", true), nil
 	}
 	if !auth.hasGrant(nodeID, wsID, scope) {
 		audit(name, "denied", "grant_denied")
-		return textResult("无权访问该节点或工作区", true)
+		return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "无权访问该节点或工作区"}
 	}
 
 	op, timeout := mapToolToOp(name)
 	if op == "" {
-		return textResult("不支持的工具操作", true)
+		return nil, &rpcError{Code: -32602, Message: "不支持的工具操作"}
 	}
 
 	wsArgs, _ := json.Marshal(stripRoutingArgs(args))
@@ -454,14 +520,20 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 	resp, err := g.backend.WorkspaceCall(wctx, nodeID, wsReq)
 	if err != nil {
 		audit(string(op), "error", "route_error")
-		return textResult(err.Error(), true)
+		return nil, classifyRouteError(err)
 	}
 	if !resp.OK {
 		audit(string(op), "error", resp.ErrorCode)
-		return textResult(fmt.Sprintf("%s (%s)", resp.Error, resp.ErrorCode), true)
+		if resp.ErrorCode == "node_busy" || resp.ErrorCode == "rate_limited" {
+			return nil, &rpcError{Code: rpcErrResourceExhausted, Message: redact.Text(resp.Error)}
+		}
+		if resp.ErrorCode == "unsupported_agent" {
+			return nil, &rpcError{Code: rpcErrServiceUnavailable, Message: redact.Text(resp.Error)}
+		}
+		return textResult(fmt.Sprintf("%s (%s)", resp.Error, resp.ErrorCode), true), nil
 	}
 	audit(string(op), "ok", "")
-	return textResult(string(resp.Data), false)
+	return textResult(string(resp.Data), false), nil
 }
 
 func mapToolToOp(name string) (protocol.WorkspaceOp, time.Duration) {

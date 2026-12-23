@@ -585,7 +585,11 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "参数解析失败"}})
 			return
 		}
-		res := g.callTool(r.Context(), r, auth, params.Name, params.Arguments)
+		res, rpcErr := g.callTool(r.Context(), r, auth, params.Name, params.Arguments)
+		if rpcErr != nil {
+			writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: rpcErr})
+			return
+		}
 		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 	default:
 		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "未知方法: " + req.Method}})
