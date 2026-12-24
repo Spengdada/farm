@@ -36,6 +36,14 @@
 
 另开一个终端执行 `./farm ls`，看到 `demo ONLINE` 就成了。浏览器面板用 `./farm ui` 打开。
 
+## 4. 接入 AI（MCP，可选）
+
+同一个 `farm` 单二进制内置 3 档零门槛 MCP 接入，登录完成后即可按需启用：
+
+- **L1 纯本机（Claude Desktop / Cursor / Claude Code）**：无需端口和域名，运行 `./farm mcp config --mode local` 复制生成的 JSON 即可。
+- **L2 无域名（局域网 / WireGuard / 纯 IP）**：运行 `./farm mcp --listen :8787 --auth token`，自动生成 Bearer Token；用 `./farm mcp config --mode token --addr <IP>:8787 --token <TOKEN>` 生成客户端配置。
+- **L3 有域名（Gemini / ChatGPT / Claude.ai）**：在 Hub `nodes.yaml` 启用 `mcp.enabled: true` + `domain` + `auto_tls: true`（或 `behind_proxy: true` 接 Nginx），重启 Hub 后运行 `./farm mcp config --mode domain --domain <你的域名> --check` 自检，并在 `farm ui` →「MCP」页面分配最小权限授权（接入 Gemini 时还可按需开启「Gemini 省确认模式」）。
+
 ## 接真机
 
 在常开的 Linux 机器上装 hub（从 GitHub Release 下载，不需要 git 或源码）：

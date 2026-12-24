@@ -326,6 +326,7 @@ func (s *server) handler() http.Handler {
 	mux.Handle("POST /api/mcp/local-workspaces", apiLive(s.handleMCPLocalWorkspaceSave))
 	mux.Handle("DELETE /api/mcp/local-workspaces/{id}", apiLive(s.handleMCPLocalWorkspaceDelete))
 	mux.Handle("GET /api/mcp/audit", apiLive(s.handleMCPAudit))
+	mux.Handle("POST /api/mcp/compat", apiLive(s.handleMCPCompatToggle))
 	mux.Handle("GET /api/service", apiLive(s.handleService))
 	mux.Handle("POST /api/service", apiLive(s.handleServiceAction))
 	mux.Handle("GET /api/fleet/update", apiLive(s.handleFleetUpdateGet))

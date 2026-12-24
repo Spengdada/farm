@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/spengdada/farm/internal/mcpserver"
 	"github.com/spengdada/farm/internal/protocol"
 	"github.com/spengdada/farm/internal/redact"
 	"github.com/spengdada/farm/internal/secure"
@@ -70,6 +71,9 @@ type Server struct {
 	wsPending map[string]chan protocol.WorkspaceResponse
 	wsCache   map[string][]protocol.WorkspaceSummary
 	wsNodeSem map[string]chan struct{}
+
+	// mcpGW 是正在运行的 MCP Gateway 指针，供热切换「Gemini 省确认模式」注解。
+	mcpGW atomic.Pointer[mcpserver.Gateway]
 }
 
 // New 组装 hub。
@@ -150,6 +154,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /v1/mcp/grants/{id}", s.adminStrict(http.HandlerFunc(s.handleMCPDeleteGrant)))
 	mux.Handle("GET /v1/mcp/workspaces", s.admin(http.HandlerFunc(s.handleMCPListWorkspaces)))
 	mux.Handle("GET /v1/mcp/audit", s.admin(http.HandlerFunc(s.handleMCPAudit)))
+	mux.Handle("POST /v1/mcp/compat", s.adminStrict(http.HandlerFunc(s.handleMCPSetCompat)))
 	mux.Handle("GET /v1/healthz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "fp": s.fp})
 	}))
@@ -189,7 +194,8 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.sweepLoop(ctx)
 	go s.dispatchLoop(ctx)
 	if gw := s.newMCPGateway(); gw != nil {
-		go func() {
+		s.mcpGW.Store(gw)
+		go func(gw *mcpserver.Gateway) {
 			defer func() {
 				if r := recover(); r != nil {
 					s.log.Error("MCP Gateway 发生 panic，不影响 Hub 核心服务", "panic", r)
@@ -198,7 +204,7 @@ func (s *Server) Run(ctx context.Context) error {
 			if err := gw.Run(ctx); err != nil {
 				s.log.Error("MCP Gateway 退出（不影响 Hub 核心服务）", "err", err)
 			}
-		}()
+		}(gw)
 	}
 
 	errCh := make(chan error, 1)
@@ -565,6 +571,15 @@ func (s *Server) onAgentMessage(ctx context.Context, a *agentConn, env *protocol
 			nc = cur
 		}
 		// 心跳只写指标。admin_state 归管理端点，conn_status 归连接生命周期。
+		if hb.WorkspacesSynced {
+			s.wsMu.Lock()
+			if len(hb.Workspaces) > 0 {
+				s.wsCache[a.nodeID] = hb.Workspaces
+			} else {
+				delete(s.wsCache, a.nodeID)
+			}
+			s.wsMu.Unlock()
+		}
 		elig := s.eligibleForAnyPool(nc, hb.Metrics)
 		return s.noteHeartbeat(ctx, a.nodeID, hb.Metrics, elig)
 

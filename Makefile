@@ -1,6 +1,6 @@
 # 构建、测试、发布都在本目录执行。
 
-VERSION ?= 1.0.0
+VERSION ?= 1.0.4
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 GO ?= go
 

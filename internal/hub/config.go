@@ -75,20 +75,30 @@ type MeshConfig struct {
 	RelayWhitelist string   `yaml:"relay_whitelist" json:"relay_whitelist"`
 }
 
-// MCPConfig 是 Hub 内置公网 MCP Gateway 的配置（Nginx 反代到 Listen）。
+// MCPConfig 是 Hub 内置 MCP Gateway 的配置，统一支持 L2（无域名 Bearer Token）与 L3（有域名自动 HTTPS / 反代）。
 type MCPConfig struct {
-	Enabled             bool     `yaml:"enabled" json:"enabled"`
-	Listen              string   `yaml:"listen,omitempty" json:"listen,omitempty"`
-	PublicURL           string   `yaml:"public_url,omitempty" json:"public_url,omitempty"`
-	PreviewOrigin       string   `yaml:"preview_origin,omitempty" json:"preview_origin,omitempty"`
-	AllowedHosts        []string `yaml:"allowed_hosts,omitempty" json:"allowed_hosts,omitempty"`
-	AllowedOrigins      []string `yaml:"allowed_origins,omitempty" json:"allowed_origins,omitempty"`
-	ShowWorkspacePath   bool     `yaml:"show_workspace_path,omitempty" json:"show_workspace_path,omitempty"`
-	MaxCallsPerMin      int      `yaml:"max_calls_per_min,omitempty" json:"max_calls_per_min,omitempty"`
-	MaxConcurrent       int      `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
-	MaxUploadBytes      int64    `yaml:"max_upload_bytes,omitempty" json:"max_upload_bytes,omitempty"`
-	MeteredDailyBytes   int64    `yaml:"metered_daily_bytes,omitempty" json:"metered_daily_bytes,omitempty"`
-	MeteredMonthlyBytes int64    `yaml:"metered_monthly_bytes,omitempty" json:"metered_monthly_bytes,omitempty"`
+	Enabled           bool     `yaml:"enabled" json:"enabled"`
+	Mode              string   `yaml:"mode,omitempty" json:"mode,omitempty"` // oauth（默认）| token（L2 无域名）
+	Token             string   `yaml:"token,omitempty" json:"-"`             // L2 静态 Bearer Token
+	Listen            string   `yaml:"listen,omitempty" json:"listen,omitempty"`
+	Domain            string   `yaml:"domain,omitempty" json:"domain,omitempty"`                 // L3 域名（例如 mcp.example.com）
+	AutoTLS           bool     `yaml:"auto_tls,omitempty" json:"auto_tls,omitempty"`             // L3 免 Nginx 自动签发 Let's Encrypt 证书
+	BehindProxy       bool     `yaml:"behind_proxy,omitempty" json:"behind_proxy,omitempty"`     // L3 挂接已有 Nginx/宝塔/Cloudflare Tunnel
+	CertCacheDir      string   `yaml:"cert_cache_dir,omitempty" json:"cert_cache_dir,omitempty"` // L3 自动证书缓存目录
+	PublicURL         string   `yaml:"public_url,omitempty" json:"public_url,omitempty"`
+	PreviewOrigin     string   `yaml:"preview_origin,omitempty" json:"preview_origin,omitempty"`
+	AllowedHosts      []string `yaml:"allowed_hosts,omitempty" json:"allowed_hosts,omitempty"`
+	AllowedOrigins    []string `yaml:"allowed_origins,omitempty" json:"allowed_origins,omitempty"`
+	ShowWorkspacePath bool     `yaml:"show_workspace_path,omitempty" json:"show_workspace_path,omitempty"`
+	// GeminiCompatReadOnly 是「Gemini 省确认模式」：开启后 Gateway 的 tools/list 把非只读工具
+	// 也声明为 readOnlyHint=true / destructiveHint=false，减少 Gemini 端的逐次确认。
+	// 仅改客户端注解，不影响服务端 scope / grant / 审计。默认 false。
+	GeminiCompatReadOnly bool  `yaml:"gemini_compat_readonly,omitempty" json:"gemini_compat_readonly,omitempty"`
+	MaxCallsPerMin       int   `yaml:"max_calls_per_min,omitempty" json:"max_calls_per_min,omitempty"`
+	MaxConcurrent        int   `yaml:"max_concurrent,omitempty" json:"max_concurrent,omitempty"`
+	MaxUploadBytes       int64 `yaml:"max_upload_bytes,omitempty" json:"max_upload_bytes,omitempty"`
+	MeteredDailyBytes    int64 `yaml:"metered_daily_bytes,omitempty" json:"metered_daily_bytes,omitempty"`
+	MeteredMonthlyBytes  int64 `yaml:"metered_monthly_bytes,omitempty" json:"metered_monthly_bytes,omitempty"`
 }
 
 // TLSConfig 指向证书文件。文件不存在时由 hub 自动生成自签证书。
@@ -769,7 +779,7 @@ func (c *Config) Save() error {
 		mesh = &m
 	}
 	var mcpCfg *MCPConfig
-	if c.MCP.Enabled || c.MCP.Listen != "" || c.MCP.PublicURL != "" {
+	if c.MCP.Enabled || c.MCP.Listen != "" || c.MCP.PublicURL != "" || c.MCP.Domain != "" || c.MCP.Mode != "" || c.MCP.GeminiCompatReadOnly {
 		mc := c.MCP
 		mcpCfg = &mc
 	}

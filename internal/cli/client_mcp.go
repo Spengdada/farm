@@ -93,3 +93,11 @@ func (c *Client) MCPAudit(ctx context.Context, clientID, nodeID string, limit in
 	err := c.do(ctx, http.MethodGet, p, nil, &out)
 	return out, err
 }
+
+// MCPCompatSet 切换「Gemini 省确认模式」（把非只读工具声明为 readOnlyHint=true）。
+func (c *Client) MCPCompatSet(ctx context.Context, enabled bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.do(ctx, http.MethodPost, "/v1/mcp/compat",
+		map[string]bool{"enabled": enabled}, &out)
+	return out, err
+}

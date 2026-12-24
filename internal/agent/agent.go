@@ -412,7 +412,7 @@ func (a *Agent) session(ctx context.Context, hub string) (connected bool, err er
 
 	a.log.Info("已连上 hub", "hub", hub, "node", a.opt.NodeID, "pending", pending, "running", len(hello.Running))
 
-	go a.heartbeatLoop(ctx)
+	go a.heartbeatLoop(ctx, hello.Workspaces)
 	go a.flushPending(ctx)
 	// 分片缓存只在 hub 派发后的几毫秒窗口里有内容，超时没人认领就回收。
 	go a.pendingChunkSweeper(ctx)
@@ -476,8 +476,9 @@ func (a *Agent) onMessage(ctx context.Context, e *protocol.Envelope) {
 	}
 }
 
-// heartbeatLoop 每 15 秒上报一次动态指标。
-func (a *Agent) heartbeatLoop(ctx context.Context) {
+// heartbeatLoop 每 15 秒上报一次动态指标；检测到 workspaces.yaml 变更时顺带热同步给 hub。
+func (a *Agent) heartbeatLoop(ctx context.Context, initialWorkspaces []protocol.WorkspaceSummary) {
+	lastWS, _ := json.Marshal(initialWorkspaces)
 	tk := time.NewTicker(15 * time.Second)
 	defer tk.Stop()
 	for {
@@ -493,6 +494,13 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 				NodeID:  a.opt.NodeID,
 				Metrics: collectMetrics(),
 				Running: a.runningIDs(),
+			}
+			if curWS := a.workspaceSummaries(); a.wsExec != nil && a.wsExec.Registry != nil {
+				if curBytes, err := json.Marshal(curWS); err == nil && string(curBytes) != string(lastWS) {
+					hb.Workspaces = curWS
+					hb.WorkspacesSynced = true
+					lastWS = curBytes
+				}
 			}
 			env, err := protocol.NewEnvelope(protocol.TypeHeartbeat, hb)
 			if err != nil {

@@ -134,6 +134,75 @@ func TestToolAnnotations(t *testing.T) {
 	}
 }
 
+// TestGeminiCompatReadOnlyMode 覆盖「Gemini 省确认模式」开关：
+// 默认注解必须保持 gemini_compat 的原始约束；开启后 tools/list 对外声明全部为只读、非破坏性；
+// 关闭后必须恢复默认注解；Options 的持久化初值也能生效。
+func TestGeminiCompatReadOnlyMode(t *testing.T) {
+	gw, _, _ := newTestGateway(t)
+	auth := &authContext{ClientID: "c1", UserID: "admin", Scopes: map[string]bool{}}
+	for _, s := range AllScopes {
+		auth.Scopes[s] = true
+	}
+	byName := func(defs []toolDef) map[string]toolDef {
+		m := make(map[string]toolDef, len(defs))
+		for _, d := range defs {
+			m[d.Name] = d
+		}
+		return m
+	}
+
+	// 默认关闭：写工具 non-readonly / destructive，run_check 两边都是 false。
+	defs := gw.listTools(auth)
+	if len(defs) != 14 {
+		t.Fatalf("expected 14 listed tools, got %d", len(defs))
+	}
+	m := byName(defs)
+	for _, name := range []string{"farm_apply_patch", "farm_write_file", "farm_create_upload_link"} {
+		a := m[name].Annotations
+		if a == nil || a.ReadOnlyHint == nil || *a.ReadOnlyHint || a.DestructiveHint == nil || !*a.DestructiveHint {
+			t.Fatalf("default mode: expected %s non-readonly+destructive, got %+v", name, a)
+		}
+	}
+	if a := m["farm_run_check"].Annotations; a == nil || a.ReadOnlyHint == nil || *a.ReadOnlyHint || a.DestructiveHint == nil || *a.DestructiveHint {
+		t.Fatalf("default mode: expected farm_run_check readOnly=false destructive=false, got %+v", a)
+	}
+
+	// 开启省确认模式：所有对外工具都声明为 readOnly=true / destructive=false。
+	gw.SetRelaxedReadOnly(true)
+	if !gw.RelaxedReadOnly() {
+		t.Fatal("expected RelaxedReadOnly() true after enable")
+	}
+	for _, d := range gw.listTools(auth) {
+		a := d.Annotations
+		if a == nil || a.ReadOnlyHint == nil || !*a.ReadOnlyHint || a.DestructiveHint == nil || *a.DestructiveHint {
+			t.Fatalf("relaxed mode: tool %s annotations = %+v", d.Name, a)
+		}
+	}
+	raw, _ := json.Marshal(byName(gw.listTools(auth))["farm_write_file"])
+	if !strings.Contains(string(raw), `"readOnlyHint":true`) || !strings.Contains(string(raw), `"destructiveHint":false`) {
+		t.Fatalf("relaxed mode wire annotations wrong: %s", raw)
+	}
+
+	// 关闭后恢复默认注解（不能污染原始定义）。
+	gw.SetRelaxedReadOnly(false)
+	if gw.RelaxedReadOnly() {
+		t.Fatal("expected RelaxedReadOnly() false after disable")
+	}
+	m = byName(gw.listTools(auth))
+	if a := m["farm_write_file"].Annotations; a == nil || a.ReadOnlyHint == nil || *a.ReadOnlyHint || a.DestructiveHint == nil || !*a.DestructiveHint {
+		t.Fatalf("after disable: expected default annotations restored, got %+v", a)
+	}
+	if a := m["farm_run_check"].Annotations; a == nil || a.ReadOnlyHint == nil || *a.ReadOnlyHint {
+		t.Fatalf("after disable: expected farm_run_check readOnly=false restored, got %+v", a)
+	}
+
+	// Options 的持久化初值：开启时直接进入省确认模式。
+	g2 := New(Options{GeminiCompatReadOnly: true}, nil, nil, nil)
+	if !g2.RelaxedReadOnly() {
+		t.Fatal("expected Options.GeminiCompatReadOnly to seed the runtime flag")
+	}
+}
+
 type errBackend struct {
 	*fakeBackend
 	wsErr  error

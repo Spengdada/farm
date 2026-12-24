@@ -360,11 +360,23 @@ func (e *Executor) readFile(ws *Config, req protocol.WorkspaceRequest) protocol.
 
 func isBinary(data []byte) bool {
 	sample := data
-	if len(sample) > 8192 {
+	truncated := len(sample) > 8192
+	if truncated {
 		sample = sample[:8192]
 	}
 	if bytes.IndexByte(sample, 0) >= 0 {
 		return true
+	}
+	if truncated {
+		// 截断可能切在多字节 UTF-8 字符中间，退回去掉末尾不完整的 rune 再校验。
+		for i := len(sample) - 1; i >= 0 && len(sample)-i <= utf8.UTFMax; i-- {
+			if utf8.RuneStart(sample[i]) {
+				if !utf8.FullRune(sample[i:]) {
+					sample = sample[:i]
+				}
+				break
+			}
+		}
 	}
 	return len(sample) > 0 && !utf8.Valid(sample)
 }

@@ -129,6 +129,10 @@ func usage() {
   farm ui [--addr 127.0.0.1:8787] [--open=false]   本机网页控制台（完全权限）
   farm ui stop|start|restart   停止面板（含前台实例）/ 启停已安装的 farm-ui 服务
   farm ui --service install|start|stop|uninstall --config <cli.yaml>   注册为系统服务
+  farm mcp [--stdio]           L1 纯本机：Stdio MCP 服务（默认，零端口零域名）
+  farm mcp --listen :8787 --auth token [--token <令牌>]   L2 无域名：HTTP + Bearer Token
+  farm mcp --domain <域名> [--behind-proxy]               L3 有域名：自动 HTTPS 或反代模式
+  farm mcp config --mode local|token|domain [--check]     输出可直接粘贴的配置并自检
   farm node <名字> [--drain | --undrain | --disable | --enable]
   farm node add              接入向导：选 Windows / Linux → 显示名 → 可选组网地址末段 → 安装包到桌面
   farm node add --os linux --alias 名字   非交互接入（自动编号、默认派发强度、出包到桌面）

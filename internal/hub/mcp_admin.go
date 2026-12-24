@@ -184,17 +184,24 @@ func (s *Server) newMCPGateway() *mcpserver.Gateway {
 		return nil
 	}
 	opt := mcpserver.Options{
-		Listen:              mc.Listen,
-		PublicURL:           mc.PublicURL,
-		PreviewOrigin:       mc.PreviewOrigin,
-		AllowedHosts:        mc.AllowedHosts,
-		AllowedOrigins:      mc.AllowedOrigins,
-		ShowWorkspacePath:   mc.ShowWorkspacePath,
-		MaxCallsPerMin:      mc.MaxCallsPerMin,
-		MaxConcurrent:       mc.MaxConcurrent,
-		MaxUploadBytes:      mc.MaxUploadBytes,
-		MeteredDailyBytes:   mc.MeteredDailyBytes,
-		MeteredMonthlyBytes: mc.MeteredMonthlyBytes,
+		AuthMode:             mc.Mode,
+		StaticToken:          mc.Token,
+		Listen:               mc.Listen,
+		Domain:               mc.Domain,
+		AutoTLS:              mc.AutoTLS,
+		BehindProxy:          mc.BehindProxy,
+		CertCacheDir:         mc.CertCacheDir,
+		PublicURL:            mc.PublicURL,
+		PreviewOrigin:        mc.PreviewOrigin,
+		AllowedHosts:         mc.AllowedHosts,
+		AllowedOrigins:       mc.AllowedOrigins,
+		ShowWorkspacePath:    mc.ShowWorkspacePath,
+		GeminiCompatReadOnly: mc.GeminiCompatReadOnly,
+		MaxCallsPerMin:       mc.MaxCallsPerMin,
+		MaxConcurrent:        mc.MaxConcurrent,
+		MaxUploadBytes:       mc.MaxUploadBytes,
+		MeteredDailyBytes:    mc.MeteredDailyBytes,
+		MeteredMonthlyBytes:  mc.MeteredMonthlyBytes,
 	}
 	return mcpserver.New(opt, s.store, &hubMCPBackend{s: s}, s.log)
 }
@@ -212,13 +219,74 @@ func (s *Server) handleMCPStatus(w http.ResponseWriter, r *http.Request) {
 			active++
 		}
 	}
+	pubURL := mc.PublicURL
+	if pubURL == "" && mc.Domain != "" {
+		pubURL = "https" + "://" + mc.Domain
+	}
+	authMode := mc.Mode
+	if authMode == "" {
+		if mc.Token != "" && pubURL == "" {
+			authMode = "token"
+		} else {
+			authMode = "oauth"
+		}
+	}
+	tier := "local"
+	if mc.Enabled {
+		if mc.Domain != "" || (len(pubURL) >= 8 && pubURL[:8] == "https://") {
+			tier = "domain"
+		} else {
+			tier = "token"
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":        mc.Enabled,
-		"listen":         mc.Listen,
-		"public_url":     mc.PublicURL,
-		"preview_origin": mc.PreviewOrigin,
-		"total_clients":  len(clients),
-		"active_clients": active,
+		"enabled":                mc.Enabled,
+		"tier":                   tier,
+		"auth_mode":              authMode,
+		"domain":                 mc.Domain,
+		"auto_tls":               mc.AutoTLS,
+		"behind_proxy":           mc.BehindProxy,
+		"listen":                 mc.Listen,
+		"public_url":             pubURL,
+		"preview_origin":         mc.PreviewOrigin,
+		"total_clients":          len(clients),
+		"active_clients":         active,
+		"gemini_compat_readonly": mc.GeminiCompatReadOnly,
+	})
+}
+
+// handleMCPSetCompat 热切换「Gemini 省确认模式」：持久化到 nodes.yaml，并立即
+// 应用到正在运行的 MCP Gateway（无需重启 Hub）。只改 tools/list 注解，
+// 不改 scope / grant 校验与审计。
+func (s *Server) handleMCPSetCompat(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.ErrorResponse{Error: "invalid json"})
+		return
+	}
+	cfg := s.config().clone()
+	cfg.MCP.GeminiCompatReadOnly = body.Enabled
+	if err := cfg.Save(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{Error: "写配置失败: " + err.Error()})
+		return
+	}
+	if err := s.reload(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, protocol.ErrorResponse{Error: "重载配置失败: " + err.Error()})
+		return
+	}
+	if gw := s.mcpGW.Load(); gw != nil {
+		gw.SetRelaxedReadOnly(body.Enabled)
+	}
+	enabled := "false"
+	if body.Enabled {
+		enabled = "true"
+	}
+	s.store.Audit(r.Context(), "admin", "", "mcp_compat_update", enabled, "ok")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                     true,
+		"gemini_compat_readonly": body.Enabled,
 	})
 }
 

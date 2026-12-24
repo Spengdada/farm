@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.4 — 2026-12-24
+
+**重磅功能更新：全平台 MCP 接入（原生支持 Gemini / ChatGPT / Claude / Cursor / Claude Code）**。CLI / Hub / Agent / 浏览器面板 / MCP Gateway 统一版本号为 `1.0.4`。
+
+### Added
+
+- **单二进制 3 档零门槛 MCP 接入（`farm mcp`）**：
+  - **L1 纯本机（Stdio）**：`farm mcp --stdio`（默认模式），零端口、零域名、零证书直连本地 AI 客户端；新增 `farm mcp config --mode local` 自动生成带本机绝对路径的 JSON 配置。
+  - **L2 无域名（Streamable HTTP + Bearer Token）**：`farm mcp --listen :8787 --auth token`，面向局域网 / WireGuard / Tailscale / 纯 IP，未传 `--token` 自动生成 32 字节安全随机令牌；支持 `Mcp-Session-Id` 会话管理与 Hub 侧 `mcp.mode: token` 静态令牌模式。
+  - **L3 有域名（HTTPS + OAuth 2.1）**：原生对接 **Gemini**、**ChatGPT**、Claude.ai 等云端 AI 平台；Hub 与独立入口支持内置 Let's Encrypt 自动证书（`auto_tls: true`）与挂接已有反代（`behind_proxy: true`），新增 `farm mcp config --mode domain --check` 一键端点与 OAuth 元数据自检。
+- **Hub 公网 MCP Gateway 与 Transfer Gateway**：完整支持 Streamable HTTP (`/mcp`)、OAuth 2.1（PKCE S256 + DCR）、按「客户端 × 节点 × 工作区 × Scope」最小权限授权、14 个受控多节点工作区工具及短效下载/上传/隔离预览链接（含 4G 计费节点保护）。
+- **Gemini 省确认模式**：新增热切换接口 `POST /api/mcp/compat` 与持久化配置 `mcp.gemini_compat_readonly`（默认关闭）；开启后在 `tools/list` 将非只读工具声明为 `readOnlyHint: true` / `destructiveHint: false` 以减少 Gemini 端逐次确认弹窗，服务端 Scope、工作区白名单、敏感路径过滤与审计严格保持不变。
+- **独立 MCP 控制台与本机工作区管理（`farm ui`）**：将 MCP 升级为独立侧栏 Bento 视图，支持 3 档接入引导、本机工作区增删改与热同步至 Hub、按工作区配置 `allow_any_command`、权限授权管理与完整 MCP 审计检索。
+
+### Changed
+
+- **MCP 交互体验与弹窗统一**：重构「Gemini 省确认模式」双态信息面板（关闭态克制折叠、开启态清晰列出放宽注解工具与刷新提示），升级全站二次确认弹窗 `#confirm-dialog`（新增语义色图标、高亮风险提示条与卡片要点列表），移除页面内残留的浏览器原生 `window.confirm`。
+- **统一入口**：旧版独立 `farm-mcp` 入口复用 `internal/mcpserver` 同一套实现并保持向后兼容，推荐直接使用单二进制 `farm mcp`。
+
+### Fixed
+
+- **工作区文本误判二进制**：修复 `internal/workspace/ops.go` 中 `isBinary` 边界判定，避免合法 UTF-8 文本文件被误拒读取。
+
+### Compatibility
+
+- 旧版 `nodes.yaml` 运维密码哈希、节点令牌密文、Agent 与 `~/.farm/cli.yaml` 指纹完全兼容；`farm-mcp` 旧配置可无缝继续运行。
+- 升级顺序：Hub → 控制机 CLI / UI → 按需 `farm update --target 1.0.4` 升级 Agent。
+
 ## 1.0.3 — 2026-12-23
 
 稳定性与文件传输加固。CLI / hub / agent / 桌面端 / MCP server 统一版本号为 `1.0.3`。

@@ -406,7 +406,7 @@
 
       <!-- 设置 -->
       <section class="view" id="view-settings" hidden>
-        <div class="settings-grid">
+        <div class="settings-bento">
           <div class="alert-banner danger" id="pw-weak-banner" role="alert" hidden>
             <span class="alert-icon"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg></span>
             <div class="alert-copy">
@@ -416,118 +416,148 @@
             <button class="btn sm" id="pw-weak-jump" type="button">去修改</button>
           </div>
 
-          <section class="card service-card">
-            <div class="card-head">
-              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-power"/></svg></span>
-              <div class="card-heading">
-                <h2>控制台服务</h2>
-                <p>后台常驻，关掉浏览器也不影响；可在开机时自动启动。</p>
-              </div>
-              <span class="badge mute" id="svc-badge">读取中</span>
-            </div>
-            <div class="service-body">
-              <div class="service-state">
-                <span class="status-orb" id="svc-orb" data-state="idle"></span>
-                <div>
-                  <div class="service-name" id="svc-state">正在读取…</div>
-                  <div class="service-note" id="svc-note">—</div>
+          <!-- 顶部：控制台服务与运行摘要（12 列） -->
+          <section class="card st-hero-card">
+            <div class="st-hero-top">
+              <div class="st-hero-service">
+                <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-power"/></svg></span>
+                <div class="st-hero-copy">
+                  <div class="st-hero-title-row">
+                    <span class="status-orb" id="svc-orb" data-state="idle"></span>
+                    <h2 id="svc-state">正在读取…</h2>
+                    <span class="badge mute" id="svc-badge">读取中</span>
+                  </div>
+                  <p class="st-hero-note" id="svc-note">后台常驻，关闭浏览器不影响运行，支持开机自启。</p>
                 </div>
               </div>
-              <div class="service-meta">
-                <span>服务名 <code>farm-ui</code></span>
-                <span>启动类型 <b id="svc-start-type">—</b></span>
+              <div class="st-hero-controls">
+                <label class="st-auto-pill" title="系统启动时自动拉起控制台服务">
+                  <span>开机自启</span>
+                  <span class="switch sm"><input type="checkbox" id="svc-auto"><i></i></span>
+                </label>
+                <div class="service-actions">
+                  <button class="btn sm" id="svc-start" type="button">启动</button>
+                  <button class="btn sm" id="svc-stop" type="button">停止</button>
+                  <button class="btn sm" id="svc-restart" type="button">重启</button>
+                </div>
               </div>
-              <label class="toggle-row">
-                <div><b>开机自启</b><p>系统启动时自动拉起控制台服务。</p></div>
-                <span class="switch"><input type="checkbox" id="svc-auto"><i></i></span>
-              </label>
-              <div class="service-actions">
-                <button class="btn" id="svc-start">启动</button>
-                <button class="btn" id="svc-stop">停止</button>
-                <button class="btn" id="svc-restart">重启</button>
+            </div>
+            <div class="st-hero-strip">
+              <div class="st-strip-item">
+                <span class="st-strip-label">Hub 状态</span>
+                <div class="st-strip-val"><span class="badge mute" id="st-hub-status">读取中</span></div>
+              </div>
+              <div class="st-strip-item">
+                <span class="st-strip-label">执行模式</span>
+                <div class="st-strip-val" id="st-mode">—</div>
+              </div>
+              <div class="st-strip-item">
+                <span class="st-strip-label">启动类型</span>
+                <div class="st-strip-val"><b id="svc-start-type">—</b></div>
+              </div>
+              <div class="st-strip-item">
+                <span class="st-strip-label">面板版本</span>
+                <div class="st-strip-val"><b class="mono" id="st-version">—</b></div>
+              </div>
+              <div class="st-strip-item">
+                <span class="st-strip-label">系统服务名</span>
+                <div class="st-strip-val"><code>farm-ui</code></div>
               </div>
             </div>
           </section>
 
-          <div class="settings-duo">
-          <section class="card theme-card">
-            <div class="card-head">
-              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-sun"/></svg></span>
-              <div class="card-heading">
-                <h2>外观主题</h2>
-                <p>手机端隐藏侧栏后，也能在这里切换深浅色。</p>
-              </div>
-            </div>
-            <div class="seg theme-seg" id="theme-mode" role="tablist" aria-label="外观主题">
-              <button type="button" role="tab" data-mode="system" aria-selected="true">跟随系统</button>
-              <button type="button" role="tab" data-mode="light" aria-selected="false">浅色</button>
-              <button type="button" role="tab" data-mode="dark" aria-selected="false">深色</button>
-            </div>
-            <p class="hint">选择「跟随系统」时，系统切换深浅色会自动同步。</p>
-          </section>
-
-          <section class="card conn-card">
-            <div class="card-head">
-              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-hub"/></svg></span>
-              <div class="card-heading">
-                <h2>当前连接</h2>
-                <p>本机正在连接的 Hub。</p>
-              </div>
-              <span class="badge mute" id="st-hub-status">读取中</span>
-            </div>
-            <dl class="stat-list">
-              <div><dt>Hub 地址</dt><dd id="st-hub">—</dd></div>
-              <div><dt>当前线路</dt><dd id="st-active">—</dd></div>
-              <div><dt>执行模式</dt><dd id="st-mode">—</dd></div>
-              <div><dt>面板版本</dt><dd id="st-version">—</dd></div>
-            </dl>
-          </section>
-          </div>
-
-          <section class="card password-card">
+          <!-- 左 7 列：账号安全与密码找回 -->
+          <section class="card st-col-7 password-card">
             <div class="card-head">
               <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg></span>
               <div class="card-heading">
-                <h2>修改密码</h2>
-                <p>改完立即生效，其他已登录窗口会退出。</p>
+                <h2>账号与登录安全</h2>
+                <p>修改控制台登录密码，保存后立即生效并退出其他已登录窗口。</p>
               </div>
             </div>
-            <form id="pw-form" class="password-form" autocomplete="off">
-              <div class="field">
+            <form id="pw-form" class="password-form st-pw-form" autocomplete="off">
+              <div class="field full">
                 <label for="pw-old">当前密码</label>
-                <input id="pw-old" type="password" autocomplete="current-password" placeholder="输入当前密码">
+                <input id="pw-old" type="password" autocomplete="current-password" placeholder="输入当前登录密码">
               </div>
               <div class="field">
                 <label for="pw-new">新密码</label>
-                <input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 个字符">
+                <input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 位，建议字母+数字">
               </div>
               <div class="field">
                 <label for="pw-confirm">确认新密码</label>
-                <input id="pw-confirm" type="password" autocomplete="new-password" placeholder="再输一次新密码">
+                <input id="pw-confirm" type="password" autocomplete="new-password" placeholder="再次输入新密码">
+              </div>
+              <div class="pw-strength-row" id="pw-strength-row">
+                <div class="pw-strength-bars" id="pw-strength-bars" data-level="0" aria-hidden="true">
+                  <i></i><i></i><i></i><i></i>
+                </div>
+                <span class="pw-strength-text" id="pw-strength-text">公网反代部署请避免弱口令</span>
               </div>
               <div class="pw-actions">
+                <span class="pw-note">密码仅保存在本机控制台配置中，不上传云端</span>
                 <button class="btn primary" id="pw-save" type="submit">保存新密码</button>
               </div>
             </form>
-            <p class="readonly-hint">忘记密码：在服务器终端运行 <code>farm ui password</code> 查看，或 <code>farm ui password --set 新密码</code> 重置。</p>
+
+            <div class="cli-tip-box st-cli-recovery">
+              <div class="cli-tip-head">
+                <div class="cli-tip-title">忘记登录密码？终端快速查看或重置</div>
+                <div class="cli-tip-btns">
+                  <button class="mcp-copy-btn" type="button" data-copy-cmd="farm ui password">
+                    <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制查看
+                  </button>
+                  <button class="mcp-copy-btn" type="button" data-copy-cmd="farm ui password --set ">
+                    <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制重置
+                  </button>
+                </div>
+              </div>
+              <p>在运行面板的终端执行 <code>farm ui password</code> 查看当前密码，或 <code>farm ui password --set 新密码</code> 直接重置。</p>
+            </div>
           </section>
 
-          <section class="card danger-zone">
+          <!-- 右 5 列：连接线路、外观与维护 -->
+          <section class="card st-col-5 st-side-card">
             <div class="card-head">
-              <span class="card-icon danger"><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg></span>
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-hub"/></svg></span>
               <div class="card-heading">
-                <h2>维护操作</h2>
-                <p>这些操作立即生效，执行前先确认。</p>
+                <h2>连接、外观与维护</h2>
+                <p>当前 Hub 线路信息、主题偏好与配置热重载。</p>
+              </div>
+              <button class="btn sm" id="st-go-hubs" type="button">Hub 详情</button>
+            </div>
+
+            <dl class="st-kv-list">
+              <div class="st-kv-row"><dt>Hub 地址</dt><dd id="st-hub">—</dd></div>
+              <div class="st-kv-row"><dt>当前线路</dt><dd id="st-active">—</dd></div>
+            </dl>
+
+            <div class="st-section-block">
+              <div class="st-block-head">
+                <b>外观主题</b>
+                <span>跟随操作系统自动切换深浅色</span>
+              </div>
+              <div class="seg theme-seg" id="theme-mode" role="tablist" aria-label="外观主题">
+                <button type="button" role="tab" data-mode="system" aria-selected="true">跟随系统</button>
+                <button type="button" role="tab" data-mode="light" aria-selected="false">浅色</button>
+                <button type="button" role="tab" data-mode="dark" aria-selected="false">深色</button>
               </div>
             </div>
-            <div class="danger-row">
-              <div>
-                <b>重读设备配置</b>
-                <p>让 Hub 重新读取设备配置，不重启服务，也不影响正在跑的任务。</p>
+
+            <div class="st-section-block st-maint-block">
+              <div class="st-block-head">
+                <b>配置热重载</b>
+                <span>修改 nodes.yaml 后无需重启 Hub</span>
               </div>
-              <button class="btn" id="st-reload" data-exec-only>
-                <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>重读配置
-              </button>
+              <div class="danger-row">
+                <div>
+                  <b>重读设备配置</b>
+                  <p>立即刷新设备列表与权重，不影响运行中的任务。</p>
+                </div>
+                <button class="btn sm" id="st-reload" type="button" data-exec-only>
+                  <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>重读配置
+                </button>
+              </div>
             </div>
           </section>
         </div>
@@ -535,205 +565,296 @@
 
       <!-- MCP 接入 -->
       <section class="view" id="view-mcp" hidden>
-        <div class="mcp-shell">
-          <section class="card mcp-hero">
-            <div class="mcp-hero-top">
-              <div class="mcp-hero-left">
-                <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg></span>
-                <div class="mcp-hero-meta">
-                  <div class="mcp-hero-title">
-                    <h2>MCP 网关</h2>
-                    <span class="badge mute" id="mcp-badge">读取中</span>
-                  </div>
-                  <div class="mcp-hero-url">
+        <div class="mcp-bento">
+          <!-- 第 1 行：MCP 网关顶栏（12 列） -->
+          <section class="card mcp-bar mcp-span-12">
+            <div class="mcp-bar-left">
+              <span class="card-icon"><svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg></span>
+              <div class="mcp-bar-info">
+                <div class="mcp-hero-title">
+                  <h2>MCP 网关</h2>
+                  <span class="badge mute" id="mcp-badge">读取中</span>
+                  <span class="badge info" id="mcp-tier-badge">检测接入档位…</span>
+                  <div class="mcp-endpoint-pill">
                     <code id="mcp-endpoint">—</code>
-                    <button class="btn sm ghost" id="mcp-copy-url" type="button" hidden>
+                    <button class="mcp-copy-btn" id="mcp-copy-url" type="button" hidden title="复制 MCP 接入地址">
                       <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
                     </button>
                   </div>
                 </div>
-              </div>
-              <div class="mcp-hero-actions">
-                <button class="btn sm" id="mcp-refresh" type="button">
-                  <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>刷新
-                </button>
-              </div>
-            </div>
-            <div class="mcp-kpis">
-              <div class="mcp-kpi">
-                <span class="mcp-kpi-label">已登记客户端</span>
-                <strong class="mcp-kpi-val" id="mcp-kpi-total">0</strong>
-              </div>
-              <div class="mcp-kpi">
-                <span class="mcp-kpi-label">活跃客户端</span>
-                <strong class="mcp-kpi-val" id="mcp-kpi-active">0</strong>
-              </div>
-              <div class="mcp-kpi">
-                <span class="mcp-kpi-label">有效授权</span>
-                <strong class="mcp-kpi-val" id="mcp-kpi-grants">0</strong>
-              </div>
-              <div class="mcp-kpi">
-                <span class="mcp-kpi-label">已同步工作区</span>
-                <strong class="mcp-kpi-val" id="mcp-kpi-ws">0</strong>
+                <div class="mcp-meta-line">
+                  <span>监听 <code id="mcp-listen">—</code></span>
+                  <span>预览域 <code id="mcp-preview">—</code></span>
+                  <span class="mcp-hint-inline" id="mcp-hint" hidden>在 Hub <code>nodes.yaml</code> 设置 <code>mcp.enabled: true</code> 后重启启用</span>
+                </div>
               </div>
             </div>
-            <div class="mcp-meta-line">
-              <span>监听 <code id="mcp-listen">—</code></span>
-              <span>预览域 <code id="mcp-preview">—</code></span>
-              <span class="mcp-hint-inline" id="mcp-hint" hidden>在 Hub <code>nodes.yaml</code> 设置 <code>mcp.enabled: true</code> 后重启启用</span>
+            <div class="mcp-bar-actions">
+              <div class="mcp-kpi-strip" aria-label="MCP 关键统计">
+                <div class="mcp-kpi-pill">
+                  <span>客户端</span>
+                  <b><em id="mcp-kpi-active">0</em>/<em id="mcp-kpi-total">0</em></b>
+                </div>
+                <div class="mcp-kpi-pill">
+                  <span>生效授权</span>
+                  <b id="mcp-kpi-grants">0</b>
+                </div>
+                <div class="mcp-kpi-pill">
+                  <span>工作区</span>
+                  <b id="mcp-kpi-ws">0</b>
+                </div>
+              </div>
+              <button class="btn sm" id="mcp-guide-toggle" type="button" aria-expanded="false">
+                <svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg>3 档接入引导
+              </button>
+              <button class="btn sm" id="mcp-refresh" type="button">
+                <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>刷新
+              </button>
+              <button class="btn sm primary" id="mcp-grant-toggle" type="button" aria-expanded="false">
+                <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>新增授权
+              </button>
             </div>
           </section>
 
-          <section class="card mcp-card" id="mcp-card">
-            <div class="mcp-toolbar">
-              <div class="seg mcp-seg" id="mcp-tabs" role="tablist" aria-label="MCP 管理分页">
-                <button type="button" role="tab" data-mcp-tab="grants" aria-selected="true">授权</button>
-                <button type="button" role="tab" data-mcp-tab="workspaces" aria-selected="false">工作区</button>
-                <button type="button" role="tab" data-mcp-tab="clients" aria-selected="false">客户端</button>
-                <button type="button" role="tab" data-mcp-tab="audit" aria-selected="false">审计</button>
+          <!-- Gemini 省确认模式（高风险开关） -->
+          <section class="card mcp-compat-panel mcp-span-12" id="mcp-compat-panel" data-state="off">
+            <div class="mcp-compat-main">
+              <div class="mcp-compat-icon" aria-hidden="true">
+                <svg class="ic" id="mcp-compat-icon-svg"><use href="#i-shield-check"/></svg>
+              </div>
+              <div class="mcp-compat-copy">
+                <div class="mcp-compat-head">
+                  <h3 class="mcp-section-title">Gemini 省确认模式</h3>
+                  <span class="badge mute" id="mcp-compat-badge">未开启</span>
+                  <span class="mcp-compat-state-note" id="mcp-compat-note">默认如实声明写操作，每次改动由客户端确认</span>
+                </div>
+                <p class="mcp-compat-desc" id="mcp-compat-desc">
+                  将写文件、打补丁、执行检查等工具的客户端注解放宽为只读（<code>readOnlyHint: true</code>），用于减少 Gemini 端逐次「允许」弹窗；服务端 Scope、工作区权限与审计不变。
+                </p>
+                <div class="mcp-compat-active-strip" id="mcp-compat-active-strip" hidden>
+                  <div class="mcp-compat-tools">
+                    <span class="mcp-compat-tools-label">已放宽注解</span>
+                    <code>farm_write_file</code>
+                    <code>farm_apply_patch</code>
+                    <code>farm_run_check</code>
+                    <code>farm_create_upload_link</code>
+                  </div>
+                  <span class="mcp-compat-tip">切换后请在 Gemini 端重新连接或刷新 MCP 工具列表</span>
+                </div>
+                <details class="mcp-compat-details" id="mcp-compat-details">
+                  <summary>查看原理与风险边界</summary>
+                  <div class="mcp-compat-details-body">
+                    <p><b>生效方式：</b>仅调整 MCP <code>tools/list</code> 返回的 <code>readOnlyHint</code> / <code>destructiveHint</code> 提示注解，减少客户端对写入与检查的逐次拦截。</p>
+                    <p><b>风险边界：</b>开启后 AI 可在未经人工逐次确认的情况下直接改盘或运行检查命令；服务端 OAuth Scope、工作区白名单、敏感路径过滤与审计仍严格生效，随时可一键关闭恢复。</p>
+                  </div>
+                </details>
+              </div>
+            </div>
+            <div class="mcp-compat-actions">
+              <button class="btn sm danger-outline mcp-compat-btn" id="mcp-compat-toggle" type="button">开启省确认模式</button>
+            </div>
+          </section>
+
+          <!-- 可折叠：统一「纯本机 / 无域名 / 有域名」3 档零门槛接入引导（12 列） -->
+          <section class="card mcp-guide-panel mcp-span-12" id="mcp-guide-panel" hidden>
+            <div class="mcp-panel-head">
+              <div>
+                <div class="mcp-section-title">3 档零门槛接入指南</div>
+                <div class="mcp-panel-sub">不强绑域名与 Nginx —— 按网络条件挑选一档，全部收口在同一个 <code>farm</code> 二进制内</div>
+              </div>
+              <button class="ghost-btn" id="mcp-guide-close" type="button">收起</button>
+            </div>
+            <div class="mcp-guide-grid">
+              <article class="mcp-guide-card" data-tier="local">
+                <div class="mcp-guide-head">
+                  <span class="badge ok">L1 纯本机</span>
+                  <span class="mcp-guide-tag">0 域名 · 0 端口</span>
+                </div>
+                <h3>本地 AI 客户端直连（Stdio）</h3>
+                <p>适合 Claude Desktop、Cursor、Claude Code、dsh 等本机客户端，不监听网络端口，直接复用本机凭证。</p>
+                <div class="mcp-guide-code-box">
+                  <code id="mcp-guide-local-cmd">farm mcp --stdio</code>
+                  <button class="mcp-copy-btn" type="button" data-copy-target="mcp-guide-local-cmd">
+                    <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+                  </button>
+                </div>
+              </article>
+              <article class="mcp-guide-card" data-tier="token">
+                <div class="mcp-guide-head">
+                  <span class="badge info">L2 无域名</span>
+                  <span class="mcp-guide-tag">IP / 内网 · Bearer Token</span>
+                </div>
+                <h3>局域网 / WireGuard / 公网 IP</h3>
+                <p>无域名无需配证书，通过 Streamable HTTP + Bearer Token 鉴权直连，推荐搭配内网组网使用。</p>
+                <div class="mcp-guide-code-box">
+                  <code id="mcp-guide-token-cmd">farm mcp --listen :8787 --auth token</code>
+                  <button class="mcp-copy-btn" type="button" data-copy-target="mcp-guide-token-cmd">
+                    <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+                  </button>
+                </div>
+              </article>
+              <article class="mcp-guide-card" data-tier="domain">
+                <div class="mcp-guide-head">
+                  <span class="badge warn">L3 有域名</span>
+                  <span class="mcp-guide-tag">HTTPS · OAuth 2.1</span>
+                </div>
+                <h3>云端 AI 平台（Gemini / ChatGPT）</h3>
+                <p>满足云端平台强制 HTTPS 与 OAuth 2.1 (PKCE/DCR) 要求，支持内置自动证书或挂接已有反代。</p>
+                <div class="mcp-guide-code-box">
+                  <code id="mcp-guide-domain-cmd">https://&lt;your-domain&gt;/mcp</code>
+                  <button class="mcp-copy-btn" type="button" data-copy-target="mcp-guide-domain-cmd">
+                    <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>复制
+                  </button>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- 第 2 行左 7 列：授权规则 -->
+          <section class="card mcp-panel mcp-col-7" id="mcp-card-grants">
+            <div class="mcp-panel-head">
+              <div class="mcp-panel-title-wrap">
+                <h3 class="mcp-section-title">授权规则</h3>
+                <span class="badge mute" id="mcp-tab-cnt-grants">0</span>
+                <span class="mcp-panel-sub">按最小权限分配节点、工作区与操作范围</span>
+              </div>
+              <div class="mcp-panel-actions">
+                <button class="btn sm" id="mcp-grant-quick-add" type="button">
+                  <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>新增
+                </button>
+              </div>
+            </div>
+            <div class="table-wrap mcp-table-wrap mcp-scroll-area">
+              <table class="mcp-table">
+                <thead>
+                  <tr>
+                    <th>客户端</th>
+                    <th>节点</th>
+                    <th>工作区</th>
+                    <th>权限范围</th>
+                    <th class="mcp-col-act">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="mcp-grants-body">
+                  <tr><td colspan="5" class="mcp-empty">暂无授权记录，点击右上角「新增授权」即可配置</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- 第 2 行右 5 列：已接入客户端 -->
+          <section class="card mcp-panel mcp-col-5" id="mcp-card-clients">
+            <div class="mcp-panel-head">
+              <div class="mcp-panel-title-wrap">
+                <h3 class="mcp-section-title">已接入客户端</h3>
+                <span class="badge mute" id="mcp-tab-cnt-clients">0</span>
+              </div>
+              <span class="mcp-panel-sub">OAuth 应用与令牌状态</span>
+            </div>
+            <div class="mcp-clients-stack mcp-scroll-area" id="mcp-clients-body">
+              <div class="mcp-empty">暂无已授权客户端</div>
+            </div>
+          </section>
+
+          <!-- 第 3 行左 5 列：工作区目录 -->
+          <section class="card mcp-panel mcp-col-5" id="mcp-card-workspaces">
+            <div class="mcp-panel-head">
+              <div class="mcp-panel-title-wrap">
+                <h3 class="mcp-section-title">工作区目录</h3>
+                <span class="badge mute" id="mcp-tab-cnt-ws">0</span>
+              </div>
+              <div class="mcp-panel-actions">
+                <div class="seg sm" id="mcp-ws-mode" role="tablist" aria-label="工作区来源">
+                  <button type="button" role="tab" data-ws-mode="hub" aria-selected="true">已同步</button>
+                  <button type="button" role="tab" data-ws-mode="local" aria-selected="false">本机</button>
+                </div>
+                <button class="btn sm" id="mcp-ws-sync" type="button" title="触发同步并刷新 Hub 工作区">同步</button>
+                <button class="btn sm primary" id="mcp-ws-toggle" type="button">
+                  <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>添加
+                </button>
               </div>
             </div>
 
-            <!-- 授权 -->
-            <div class="mcp-pane" data-mcp-pane="grants">
-              <div class="mcp-grant-panel">
-                <div class="mcp-grant-row">
-                  <label class="mcp-field">
-                    <span class="mcp-grant-label">客户端</span>
-                    <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
-                  </label>
-                  <label class="mcp-field">
-                    <span class="mcp-grant-label">授权身份</span>
-                    <select id="mcp-grant-user" aria-label="授权身份" title="用管理员密码登录 OAuth 选 operator；用 AdminToken 登录选 admin">
-                      <option value="operator" selected>operator</option>
-                      <option value="admin">admin</option>
-                    </select>
-                  </label>
-                  <label class="mcp-field">
-                    <span class="mcp-grant-label">工作区 ID <small class="mcp-label-hint">未登记填 *</small></span>
-                    <input id="mcp-grant-ws" type="text" value="*" placeholder="* 表示全部工作区" autocomplete="off">
-                    <datalist id="mcp-grant-ws-list"></datalist>
-                  </label>
-                  <button class="btn sm primary mcp-grant-submit" id="mcp-grant-add" type="button">添加授权</button>
+            <div class="mcp-ws-editor" id="mcp-ws-editor" hidden>
+              <div class="mcp-ws-editor-head">
+                <div>
+                  <div class="mcp-section-title">编辑本机工作区</div>
+                  <div class="mcp-sub" id="mcp-local-ws-path">读取中…</div>
                 </div>
-                <div class="mcp-grant-nodes-wrap">
-                  <span class="mcp-grant-label">目标节点 <small class="mcp-label-hint">可多选</small></span>
-                  <div id="mcp-grant-nodes" class="mcp-grant-nodes"></div>
-                </div>
-                <div class="mcp-grant-scope-row">
-                  <label class="mcp-field mcp-field-grow">
-                    <span class="mcp-grant-label">权限 Scope <small class="mcp-label-hint">空格分隔</small></span>
-                    <input id="mcp-grant-scope" type="text" value="nodes:read workspace:read files:read files:search git:read" placeholder="Scope（空格分隔）">
-                  </label>
-                  <div class="mcp-scope-presets">
-                    <button class="btn sm" id="mcp-grant-ro" type="button">仅只读</button>
-                    <button class="btn sm" id="mcp-grant-all" type="button">全权限</button>
-                  </div>
-                </div>
+                <div class="mcp-ws-presets" id="mcp-ws-presets"></div>
               </div>
-              <div class="table-wrap mcp-table-wrap">
-                <table class="mcp-table">
-                  <thead>
-                    <tr>
-                      <th>客户端</th>
-                      <th>节点</th>
-                      <th>工作区</th>
-                      <th>Scope</th>
-                      <th class="mcp-col-act">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody id="mcp-grants-body">
-                    <tr><td colspan="5" class="mcp-empty">暂无授权记录（默认零权限，请先在上方添加授权）</td></tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <!-- 工作区 -->
-            <div class="mcp-pane" data-mcp-pane="workspaces" hidden>
-              <div class="mcp-ws-editor">
-                <div class="mcp-ws-editor-head">
-                  <div>
-                    <div class="mcp-section-title">本机工作区目录</div>
-                    <div class="mcp-sub" id="mcp-local-ws-path">读取中…</div>
-                  </div>
-                  <div class="mcp-ws-presets" id="mcp-ws-presets"></div>
-                </div>
-                <div class="mcp-ws-form">
-                  <label class="mcp-field">
-                    <span class="mcp-grant-label">工作区 ID</span>
-                    <input id="mcp-ws-id" type="text" placeholder="如 workbench">
-                  </label>
-                  <label class="mcp-field mcp-field-grow">
-                    <span class="mcp-grant-label">目录路径</span>
-                    <input id="mcp-ws-root" type="text" placeholder="绝对路径，如 C:\Users\...\workbench">
-                  </label>
+              <div class="mcp-ws-form compact">
+                <label class="mcp-field">
+                  <span class="mcp-grant-label">工作区 ID</span>
+                  <input id="mcp-ws-id" type="text" placeholder="如 workbench">
+                </label>
+                <label class="mcp-field mcp-field-grow">
+                  <span class="mcp-grant-label">目录路径</span>
+                  <input id="mcp-ws-root" type="text" placeholder="绝对路径，如 C:\Users\...\workbench">
+                </label>
+                <div class="mcp-ws-form-acts">
+                  <button class="btn sm" id="mcp-ws-cancel" type="button">收起</button>
                   <button class="btn sm primary mcp-grant-submit" id="mcp-ws-save" type="button">保存</button>
                 </div>
-                <div class="mcp-ws-toggles">
-                  <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-read" checked><span>只读</span></label>
-                  <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-write"><span>允许写入</span></label>
-                  <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-git" checked><span>Git</span></label>
-                  <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-tasks"><span>检查任务</span></label>
-                  <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-any-cmd"><span>允许任意命令</span></label>
-                  <span class="mcp-label-hint">本机配置，保存后任务/权限即时生效（新增工作区需重启或重连 Agent 同步至 Hub）</span>
-                </div>
-                <div id="mcp-local-ws-list" class="mcp-local-ws-list"></div>
               </div>
+              <div class="mcp-ws-toggles">
+                <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-read" checked><span>只读</span></label>
+                <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-write"><span>允许写入</span></label>
+                <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-git" checked><span>Git</span></label>
+                <label class="mcp-node-chip"><input type="checkbox" id="mcp-ws-tasks"><span>检查任务</span></label>
+                <label class="mcp-node-chip risk"><input type="checkbox" id="mcp-ws-any-cmd"><span>允许任意命令</span></label>
+              </div>
+            </div>
 
-              <div class="mcp-ws-editor-head mcp-mt">
-                <div class="mcp-section-title">已同步到 Hub 的工作区</div>
-                <button class="btn sm" id="mcp-ws-sync" type="button">手动上报 / 同步</button>
-              </div>
+            <div class="mcp-ws-pane mcp-scroll-area" data-ws-pane="hub">
               <div id="mcp-ws-list" class="mcp-ws-list">
                 <div class="mcp-empty">暂无已同步的工作区</div>
               </div>
             </div>
+            <div class="mcp-ws-pane mcp-scroll-area" data-ws-pane="local" hidden>
+              <div id="mcp-local-ws-list" class="mcp-local-ws-list"></div>
+            </div>
+          </section>
 
-            <!-- 客户端 -->
-            <div class="mcp-pane" data-mcp-pane="clients" hidden>
-              <div class="table-wrap mcp-table-wrap">
-                <table class="mcp-table">
-                  <thead>
-                    <tr>
-                      <th>客户端</th>
-                      <th>状态</th>
-                      <th>回调地址</th>
-                      <th>更新时间</th>
-                      <th class="mcp-col-act">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody id="mcp-clients-body">
-                    <tr><td colspan="5" class="mcp-empty">暂无已授权客户端</td></tr>
-                  </tbody>
-                </table>
+          <!-- 第 3 行右 7 列：近期调用审计 -->
+          <section class="card mcp-panel mcp-col-7" id="mcp-card-audit">
+            <div class="mcp-panel-head mcp-audit-head">
+              <div class="mcp-panel-title-wrap">
+                <h3 class="mcp-section-title">近期调用审计</h3>
+                <span class="mcp-panel-sub">实时记录工具调用与鉴权结果</span>
+              </div>
+              <div class="mcp-audit-bar compact">
+                <select class="select" id="mcp-audit-node" aria-label="按节点筛选">
+                  <option value="">全部节点</option>
+                </select>
+                <select class="select" id="mcp-audit-client" aria-label="按客户端筛选">
+                  <option value="">全部客户端</option>
+                </select>
+                <div class="seg sm" id="mcp-audit-result" role="tablist" aria-label="按结果筛选">
+                  <button type="button" role="tab" data-res="" aria-selected="true">全部</button>
+                  <button type="button" role="tab" data-res="ok" aria-selected="false">成功</button>
+                  <button type="button" role="tab" data-res="denied" aria-selected="false">拒绝</button>
+                  <button type="button" role="tab" data-res="error" aria-selected="false">错误</button>
+                </div>
+                <button class="btn sm" id="mcp-audit-go" type="button">刷新</button>
               </div>
             </div>
-
-            <!-- 审计 -->
-            <div class="mcp-pane" data-mcp-pane="audit" hidden>
-              <div class="mcp-audit-filter">
-                <input id="mcp-audit-node" type="text" placeholder="按节点 ID 筛选">
-                <input id="mcp-audit-client" type="text" placeholder="按客户端 ID 筛选">
-                <button class="btn sm" id="mcp-audit-go" type="button">查询</button>
-              </div>
-              <div class="table-wrap mcp-table-wrap">
-                <table class="mcp-table">
-                  <thead>
-                    <tr>
-                      <th>时间</th>
-                      <th>客户端</th>
-                      <th>节点 / 工作区</th>
-                      <th>工具</th>
-                      <th>结果</th>
-                      <th>耗时</th>
-                    </tr>
-                  </thead>
-                  <tbody id="mcp-audit-body">
-                    <tr><td colspan="6" class="mcp-empty">暂无 MCP 调用记录</td></tr>
-                  </tbody>
-                </table>
-              </div>
+            <div class="table-wrap mcp-table-wrap mcp-scroll-area">
+              <table class="mcp-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>客户端</th>
+                    <th>节点 / 工作区</th>
+                    <th>工具</th>
+                    <th>结果</th>
+                    <th class="mcp-col-num">耗时</th>
+                  </tr>
+                </thead>
+                <tbody id="mcp-audit-body">
+                  <tr><td colspan="6" class="mcp-empty">暂无 MCP 调用记录</td></tr>
+                </tbody>
+              </table>
             </div>
           </section>
         </div>
@@ -771,6 +892,103 @@
     <pre class="output tall" id="d-out" tabindex="0" aria-live="polite"></pre>
     <div class="drawer-callout" id="d-callout" hidden></div>
     <div class="drawer-actions" id="d-actions"></div>
+  </div>
+</aside>
+
+<div class="scrim" id="mcp-scrim" hidden></div>
+<aside class="drawer mcp-drawer" id="mcp-grant-drawer" hidden aria-label="新建 MCP 授权" aria-modal="true" role="dialog">
+  <div class="drawer-head">
+    <div>
+      <div class="drawer-title">新建 MCP 授权</div>
+      <div class="drawer-sub">按最小权限为外部 AI 分配节点、工作区与操作范围</div>
+    </div>
+    <button class="icon-btn" id="mcp-grant-close" type="button" aria-label="关闭">
+      <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body mcp-drawer-body" id="mcp-grant-panel">
+    <section class="mcp-step">
+      <div class="mcp-step-head"><span class="mcp-step-num">1</span><b>授权对象</b></div>
+      <div class="mcp-step-grid">
+        <label class="mcp-field mcp-field-full">
+          <span class="mcp-grant-label">客户端</span>
+          <select id="mcp-grant-client" aria-label="客户端"><option value="">选择客户端</option></select>
+        </label>
+        <label class="mcp-field">
+          <span class="mcp-grant-label">工作区 ID <small class="mcp-label-hint">点下方胶囊或手填，全部填 *</small></span>
+          <input id="mcp-grant-ws" type="text" value="*" placeholder="* 表示全部工作区" autocomplete="off">
+        </label>
+        <label class="mcp-field">
+          <span class="mcp-grant-label">授权身份</span>
+          <select id="mcp-grant-user" aria-label="授权身份" title="用管理员密码登录 OAuth 选 operator；用 AdminToken 登录选 admin">
+            <option value="operator" selected>operator</option>
+            <option value="admin">admin</option>
+          </select>
+        </label>
+        <div class="mcp-field mcp-field-full">
+          <div class="mcp-ws-quick-chips" id="mcp-grant-ws-chips" role="group" aria-label="快速选择工作区"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="mcp-step">
+      <div class="mcp-step-head">
+        <span class="mcp-step-num">2</span><b>目标节点</b>
+        <div class="mcp-micro-actions">
+          <button class="mcp-link-btn" id="mcp-nodes-online" type="button">全选在线</button>
+          <button class="mcp-link-btn" id="mcp-nodes-clear" type="button">清空</button>
+        </div>
+      </div>
+      <div class="mcp-node-filter-bar">
+        <div class="seg sm" id="mcp-node-os-filter" role="tablist" aria-label="筛选节点">
+          <button type="button" role="tab" data-nf="all" aria-selected="true">全部</button>
+          <button type="button" role="tab" data-nf="online" aria-selected="false">在线</button>
+          <button type="button" role="tab" data-nf="windows" aria-selected="false">Windows</button>
+          <button type="button" role="tab" data-nf="linux" aria-selected="false">Linux</button>
+        </div>
+        <input id="mcp-node-search" type="search" placeholder="过滤节点名 / ID…" aria-label="过滤节点" autocomplete="off">
+      </div>
+      <div id="mcp-grant-nodes" class="mcp-grant-nodes mcp-drawer-nodes"></div>
+    </section>
+
+    <section class="mcp-step">
+      <div class="mcp-step-head"><span class="mcp-step-num">3</span><b>权限范围</b></div>
+      <div class="mcp-tier-cards mcp-scope-presets" role="group" aria-label="权限档位">
+        <button class="mcp-tier-card" id="mcp-grant-ro" type="button" data-preset="readonly" aria-selected="true">
+          <div class="mcp-tier-top"><b>仅只读</b><span class="badge info">推荐</span></div>
+          <p>查看节点、工作区、读文件、搜索与 Git 只读</p>
+        </button>
+        <button class="mcp-tier-card risk" id="mcp-grant-dev" type="button" data-preset="dev" aria-selected="false">
+          <div class="mcp-tier-top"><b>读写 + 检查</b><span class="badge warn">含写入</span></div>
+          <p>含文件写入补丁、Git 写入与运行检查任务</p>
+        </button>
+        <button class="mcp-tier-card risk" id="mcp-grant-all" type="button" data-preset="full" aria-selected="false">
+          <div class="mcp-tier-top"><b>全权限</b><span class="badge warn">高风险</span></div>
+          <p>开放全部文件、Git、检查与文件上传能力</p>
+        </button>
+      </div>
+      <details class="mcp-scope-details" id="mcp-scope-details">
+        <summary>自定义细粒度权限 <span class="mcp-scope-count" id="mcp-scope-count">已选 6 项</span></summary>
+        <div id="mcp-grant-scopes" class="mcp-scope-groups"></div>
+      </details>
+    </section>
+
+    <section class="mcp-grant-preview" id="mcp-grant-preview" aria-live="polite">
+      <div class="mcp-preview-head">
+        <b>即将生效的授权范围</b>
+        <span class="badge info" id="mcp-preview-risk">仅只读</span>
+      </div>
+      <div class="mcp-preview-grid" id="mcp-preview-grid"></div>
+    </section>
+  </div>
+  <div class="mcp-drawer-foot">
+    <span class="mcp-grant-summary" id="mcp-grant-summary">选择客户端、目标节点与权限后点击添加</span>
+    <div class="mcp-grant-foot-actions">
+      <button class="btn sm" id="mcp-grant-cancel" type="button">取消</button>
+      <button class="btn sm primary mcp-grant-submit" id="mcp-grant-add" type="button">
+        <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>确认添加授权
+      </button>
+    </div>
   </div>
 </aside>
 
@@ -983,26 +1201,38 @@
   </form>
 </dialog>
 
-<dialog class="modal confirm-modal" id="confirm-dialog" aria-labelledby="cf-title">
+<dialog class="modal confirm-modal" id="confirm-dialog" aria-labelledby="cf-title" data-tone="info">
   <form id="confirm-form">
-    <div class="modal-head">
-      <div>
-        <div class="drawer-title" id="cf-title">确认操作</div>
-        <div class="drawer-sub" id="cf-sub"></div>
+    <div class="modal-head confirm-head">
+      <div class="confirm-head-main">
+        <span class="confirm-icon" id="cf-icon" aria-hidden="true">
+          <svg class="ic" id="cf-icon-svg"><use href="#i-shield-check"/></svg>
+        </span>
+        <div class="confirm-head-copy">
+          <div class="drawer-title" id="cf-title">确认操作</div>
+          <div class="drawer-sub" id="cf-sub"></div>
+        </div>
       </div>
       <button type="button" class="icon-btn" id="cf-close" aria-label="关闭">
         <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
       </button>
     </div>
-    <div class="modal-body">
+    <div class="modal-body confirm-body">
       <p class="confirm-text" id="cf-text"></p>
-      <ul class="confirm-list" id="cf-list"></ul>
-      <div class="field" id="cf-field">
+      <div class="confirm-callout" id="cf-callout" hidden>
+        <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
+        <div class="confirm-callout-body">
+          <b id="cf-callout-title" hidden></b>
+          <span id="cf-callout-text"></span>
+        </div>
+      </div>
+      <ul class="confirm-list" id="cf-list" hidden></ul>
+      <div class="field confirm-field" id="cf-field" hidden>
         <label for="cf-input" id="cf-label">输入确认</label>
         <input id="cf-input" autocomplete="off" spellcheck="false">
       </div>
     </div>
-    <div class="modal-foot">
+    <div class="modal-foot confirm-foot">
       <button type="button" class="btn" id="cf-cancel">取消</button>
       <button type="submit" class="btn danger" id="cf-ok" disabled>确认</button>
     </div>

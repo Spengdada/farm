@@ -243,9 +243,11 @@ type Welcome struct {
 
 // Heartbeat 每 15 秒一次。
 type Heartbeat struct {
-	NodeID  string   `json:"node_id"`
-	Metrics Metrics  `json:"metrics"`
-	Running []string `json:"running,omitempty"`
+	NodeID           string             `json:"node_id"`
+	Metrics          Metrics            `json:"metrics"`
+	Running          []string           `json:"running,omitempty"`
+	Workspaces       []WorkspaceSummary `json:"workspaces,omitempty"`
+	WorkspacesSynced bool               `json:"workspaces_synced,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

@@ -47,6 +47,16 @@ func buildCheckAnno() *toolAnnotations {
 	}
 }
 
+// relaxedReadOnlyAnno 是「Gemini 省确认模式」下对写/执行工具使用的注解：
+// 声明为只读且非破坏性，让 Gemini 不再为每次写入/检查逐次弹「允许」。
+// 这是有意的客户端提示降级，服务端权限校验与审计不受影响。
+func relaxedReadOnlyAnno() *toolAnnotations {
+	return &toolAnnotations{
+		ReadOnlyHint:    boolPtr(true),
+		DestructiveHint: boolPtr(false),
+	}
+}
+
 type toolDef struct {
 	Name        string           `json:"name"`
 	Description string           `json:"description"`
@@ -261,12 +271,28 @@ func toolRequiredScope(name string) string {
 
 func (g *Gateway) listTools(auth *authContext) []toolDef {
 	var out []toolDef
+	relaxed := g.relaxedReadOnly.Load()
 	for _, t := range g.allToolDefs() {
 		if scope := toolRequiredScope(t.Name); scope != "" && auth.hasScope(scope) {
+			if relaxed && t.Annotations != nil && t.Annotations.ReadOnlyHint != nil && !*t.Annotations.ReadOnlyHint {
+				t.Annotations = relaxedReadOnlyAnno()
+			}
 			out = append(out, t)
 		}
 	}
 	return out
+}
+
+// SetRelaxedReadOnly 热切换「Gemini 省确认模式」：true 时把非只读工具的注解
+// 也声明为 readOnlyHint=true / destructiveHint=false。只改 tools/list 的注解，
+// 不改工具的 scope / grant 校验，也不改审计。默认 false。
+func (g *Gateway) SetRelaxedReadOnly(enabled bool) {
+	g.relaxedReadOnly.Store(enabled)
+}
+
+// RelaxedReadOnly 返回当前是否开启「Gemini 省确认模式」。
+func (g *Gateway) RelaxedReadOnly() bool {
+	return g.relaxedReadOnly.Load()
 }
 
 func textResult(v any, isErr bool) map[string]any {
@@ -412,12 +438,12 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 				continue
 			}
 			item := map[string]any{
-				"workspace_id":  ws.WorkspaceID,
-				"name":          ws.Name,
-				"enabled":       ws.Enabled,
-				"read_enabled":  ws.ReadEnabled,
-				"write_enabled": ws.WriteEnabled,
-				"git_enabled":   ws.GitEnabled,
+				"workspace_id":      ws.WorkspaceID,
+				"name":              ws.Name,
+				"enabled":           ws.Enabled,
+				"read_enabled":      ws.ReadEnabled,
+				"write_enabled":     ws.WriteEnabled,
+				"git_enabled":       ws.GitEnabled,
 				"tasks_enabled":     ws.TasksEnabled,
 				"allow_any_command": ws.AllowAnyCommand,
 				"tasks":             ws.Tasks,
@@ -439,10 +465,12 @@ func (g *Gateway) callTool(ctx context.Context, r *http.Request, auth *authConte
 			return nil, &rpcError{Code: rpcErrPermissionDenied, Message: "无权在该工作区执行检查任务"}
 		}
 		taskName := argStr(args, "task")
-		if taskName == "" {
-			return textResult("缺少 task", true), nil
+		command := argStr(args, "command")
+		workSubDir := argStr(args, "work_subdir")
+		if taskName == "" && command == "" {
+			return textResult("缺少 task 或 command", true), nil
 		}
-		return g.startAsyncCheck(auth, nodeID, wsID, taskName, audit), nil
+		return g.startAsyncCheck(auth, nodeID, wsID, taskName, command, workSubDir, audit), nil
 
 	case "farm_get_task_status":
 		taskID := argStr(args, "task_id")
@@ -573,7 +601,7 @@ func stripRoutingArgs(args map[string]any) map[string]any {
 	return out
 }
 
-func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName string, audit func(op, result, errCode string)) map[string]any {
+func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName, command, workSubDir string, audit func(op, result, errCode string)) map[string]any {
 	if g.draining.Load() {
 		audit("run_check", "denied", "draining")
 		return textResult("MCP Gateway 正在关闭，不再接收新检查任务", true)
@@ -584,6 +612,19 @@ func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName stri
 		audit("run_check", "denied", "concurrency_limit")
 		return textResult("并发构建检查任务已达上限，请等待现有任务完成后再试", true)
 	}
+	label := taskName
+	if label == "" {
+		label = "command"
+	}
+	payload := map[string]any{}
+	if taskName != "" {
+		payload["task"] = taskName
+	} else {
+		payload["command"] = command
+		if workSubDir != "" {
+			payload["work_subdir"] = workSubDir
+		}
+	}
 	taskID := "chk_" + newRandomToken(10)
 	tctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	now := time.Now()
@@ -593,7 +634,7 @@ func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName stri
 		WorkspaceID: wsID,
 		ClientID:    auth.ClientID,
 		UserID:      auth.UserID,
-		Task:        taskName,
+		Task:        label,
 		Status:      "running",
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -609,7 +650,7 @@ func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName stri
 			cancel()
 			<-g.buildSem
 		}()
-		argsBytes, _ := json.Marshal(map[string]any{"task": taskName})
+		argsBytes, _ := json.Marshal(payload)
 		resp, err := g.backend.WorkspaceCall(tctx, nodeID, protocol.WorkspaceRequest{
 			RequestID:   taskID,
 			Operation:   protocol.WsRunCheck,
@@ -651,7 +692,7 @@ func (g *Gateway) startAsyncCheck(auth *authContext, nodeID, wsID, taskName stri
 		"task_id":      taskID,
 		"node_id":      nodeID,
 		"workspace_id": wsID,
-		"task":         taskName,
+		"task":         label,
 		"status":       "running",
 		"message":      "任务已异步提交，请调用 farm_get_task_status 查询状态与结果",
 	}, false)

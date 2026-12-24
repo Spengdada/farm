@@ -1,7 +1,8 @@
-// farm 是单二进制入口，三个身份：
+// farm 是单二进制入口，四个身份：
 //
 //	farm hub    控制面，跑在云上，7x24
 //	farm agent  工位端，注册成系统服务
+//	farm mcp    统一 3 档 MCP 接入（纯本机 Stdio / 无域名 Token / 有域名 HTTPS）
 //	farm <verb> 本机 CLI，给 Agent / 脚本 / 桌面端调用
 package main
 
@@ -29,7 +30,7 @@ import (
 )
 
 // Version 由 -ldflags "-X main.Version=..." 注入；裸 go build 也有合理默认。
-var Version = "1.0.3"
+var Version = "1.0.4"
 
 func main() { os.Exit(run()) }
 
@@ -45,6 +46,8 @@ func run() int {
 		return runAgent(os.Args[2:])
 	case "ui":
 		return runUI(os.Args[2:])
+	case "mcp":
+		return runMCP(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("farm %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0

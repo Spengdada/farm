@@ -285,3 +285,32 @@ func TestRunCheckAllowAnyCommand(t *testing.T) {
 		t.Fatalf("expected arbitrary command output, got %+v", resAllowed)
 	}
 }
+
+func TestIsBinaryTruncatedUTF8(t *testing.T) {
+	// 3-byte Chinese rune split across byte 8192 boundary (1 byte and 2 bytes inside sample)
+	for _, pad := range []int{8191, 8190} {
+		data := append([]byte(strings.Repeat("a", pad)), []byte("中rest")...)
+		if isBinary(data) {
+			t.Fatalf("expected UTF-8 text with Chinese rune starting at %d not to be detected as binary", pad)
+		}
+	}
+	// 4-byte emoji split across byte 8192 boundary
+	for _, pad := range []int{8191, 8190, 8189} {
+		data := append([]byte(strings.Repeat("a", pad)), []byte("😀rest")...)
+		if isBinary(data) {
+			t.Fatalf("expected UTF-8 text with 4-byte rune starting at %d not to be detected as binary", pad)
+		}
+	}
+	// Exact binary with NUL byte
+	if !isBinary([]byte("hello\x00world")) {
+		t.Fatalf("expected NUL-containing data to be detected as binary")
+	}
+	// Invalid UTF-8 bytes
+	if !isBinary([]byte{0xff, 0xfe, 0xfd}) {
+		t.Fatalf("expected invalid UTF-8 data to be detected as binary")
+	}
+	// Un-truncated trailing incomplete UTF-8 rune should still be detected as invalid
+	if !isBinary([]byte("hello\xe4\xb8")) {
+		t.Fatalf("expected short truncated invalid UTF-8 to be detected as binary")
+	}
+}

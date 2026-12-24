@@ -10,6 +10,7 @@ package mcpserver
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,10 +19,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/spengdada/farm/internal/protocol"
 	"github.com/spengdada/farm/internal/storage"
@@ -31,7 +36,7 @@ const (
 	// MCPProtoVersion 是当前支持的 MCP 协议版本。
 	MCPProtoVersion = "2025-06-18"
 	ServerName      = "farm-mcp-gateway"
-	ServerVersion   = "1.0.3"
+	ServerVersion   = "1.0.4"
 )
 
 // AllScopes 是本网关定义的全部 OAuth Scope。
@@ -60,6 +65,12 @@ var DefaultReadOnlyScopes = []string{
 // Options 配置 MCP Gateway。
 type Options struct {
 	Listen               string   // 例如 127.0.0.1:18080
+	AuthMode             string   // oauth（默认）| token（L2 无域名）
+	StaticToken          string   // L2 静态 Bearer Token
+	Domain               string   // L3 域名（如 mcp.example.com）
+	AutoTLS              bool     // L3 免 Nginx 自动签发 Let's Encrypt 证书
+	BehindProxy          bool     // L3 挂接已有反代（Nginx/宝塔/Cloudflare Tunnel）
+	CertCacheDir         string   // L3 自动证书缓存目录
 	PublicURL            string   // 例如 https://mcp.example.com
 	PreviewOrigin        string   // 可选隔离预览域名，例如 https://preview.example.com
 	AllowedHosts         []string // 禁止将任意 Host 当作可信域名
@@ -82,13 +93,37 @@ type Options struct {
 	MeteredDailyBytes    int64
 	MeteredMonthlyBytes  int64
 	ShowWorkspacePath    bool
+	// GeminiCompatReadOnly 是「Gemini 省确认模式」的持久化初值：开启后 tools/list
+	// 会把非只读工具也声明为 readOnlyHint=true / destructiveHint=false，减少客户端逐次确认。
+	// 仅影响客户端展示的注解，服务端 scope / grant / 审计校验完全不变。默认 false。
+	GeminiCompatReadOnly bool
 	TempDir              string
 }
 
 func (o *Options) withDefaults() Options {
 	cp := *o
+	cp.Domain = strings.TrimSpace(cp.Domain)
+	cp.StaticToken = strings.TrimSpace(cp.StaticToken)
+	cp.AuthMode = strings.ToLower(strings.TrimSpace(cp.AuthMode))
+	if cp.Domain != "" && cp.PublicURL == "" {
+		cp.PublicURL = "https" + "://" + cp.Domain
+	}
+	if cp.Domain != "" && len(cp.AllowedHosts) == 0 {
+		cp.AllowedHosts = []string{cp.Domain}
+	}
+	if cp.AuthMode == "" {
+		if cp.StaticToken != "" && cp.PublicURL == "" {
+			cp.AuthMode = "token"
+		} else {
+			cp.AuthMode = "oauth"
+		}
+	}
 	if cp.Listen == "" {
-		cp.Listen = "127.0.0.1:18080"
+		if cp.AutoTLS && cp.Domain != "" && !cp.BehindProxy {
+			cp.Listen = ":443"
+		} else {
+			cp.Listen = "127.0.0.1:18080"
+		}
 	}
 	cp.PublicURL = strings.TrimRight(strings.TrimSpace(cp.PublicURL), "/")
 	cp.PreviewOrigin = strings.TrimRight(strings.TrimSpace(cp.PreviewOrigin), "/")
@@ -173,7 +208,9 @@ type Gateway struct {
 	asyncTasks  map[string]*asyncTask
 	buildSem    chan struct{}
 	draining    atomic.Bool
-	httpSrv     *http.Server
+	// relaxedReadOnly 为 Gemini 省确认模式的运行时开关，由 Hub 管理端热切换。
+	relaxedReadOnly atomic.Bool
+	httpSrv         *http.Server
 }
 
 type mcpSession struct {
@@ -214,7 +251,7 @@ func New(opt Options, store *storage.Store, backend Backend, log *slog.Logger) *
 		log = slog.Default()
 	}
 	o := opt.withDefaults()
-	return &Gateway{
+	g := &Gateway{
 		opt:         o,
 		store:       store,
 		backend:     backend,
@@ -228,6 +265,8 @@ func New(opt Options, store *storage.Store, backend Backend, log *slog.Logger) *
 		asyncTasks:  make(map[string]*asyncTask),
 		buildSem:    make(chan struct{}, 2),
 	}
+	g.relaxedReadOnly.Store(o.GeminiCompatReadOnly)
+	return g
 }
 
 func clientIP(r *http.Request) string {
@@ -316,20 +355,65 @@ func (g *Gateway) Handler() http.Handler {
 	return g.hostAndCORSMiddleware(mux)
 }
 
-// Run 启动本地监听（由 Nginx 终止 TLS 并反代过来）并在 ctx 取消时优雅关闭。
+// Run 启动 MCP Gateway（支持 L2 Token / L3 自动 HTTPS / L3 反代模式）并在 ctx 取消时优雅关闭。
 func (g *Gateway) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", g.opt.Listen)
-	if err != nil {
-		return fmt.Errorf("mcpserver: listen %s: %w", g.opt.Listen, err)
-	}
+	useAutoTLS := g.opt.AutoTLS && g.opt.Domain != "" && !g.opt.BehindProxy
+
+	var (
+		ln           net.Listener
+		challengeSrv *http.Server
+		err          error
+	)
 	g.httpSrv = &http.Server{
+		Addr:              g.opt.Listen,
 		Handler:           g.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	g.log.Info("MCP Gateway 已启动", "listen", g.opt.Listen, "public_url", g.opt.PublicURL)
+
+	if useAutoTLS {
+		cacheDir := strings.TrimSpace(g.opt.CertCacheDir)
+		if cacheDir == "" {
+			if g.opt.TempDir != "" {
+				cacheDir = filepath.Join(g.opt.TempDir, "autocert")
+			} else {
+				cacheDir = defaultAutocertDir()
+			}
+		}
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			return fmt.Errorf("mcpserver: create autocert dir %s: %w", cacheDir, err)
+		}
+		mgr := &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(g.opt.Domain),
+			Cache:      autocert.DirCache(cacheDir),
+		}
+		g.httpSrv.TLSConfig = &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: mgr.GetCertificate,
+		}
+		if ln80, err80 := net.Listen("tcp", ":80"); err80 == nil {
+			challengeSrv = &http.Server{
+				Handler:           mgr.HTTPHandler(nil),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() { _ = challengeSrv.Serve(ln80) }()
+		} else {
+			g.log.Warn("MCP AutoTLS :80 不可用，将仅通过 443 TLS-ALPN-01 申请证书", "err", err80)
+		}
+		g.log.Info("MCP Gateway 已启动（L3 自动 HTTPS）", "listen", g.opt.Listen, "domain", g.opt.Domain, "public_url", g.opt.PublicURL)
+	} else {
+		ln, err = net.Listen("tcp", g.opt.Listen)
+		if err != nil {
+			return fmt.Errorf("mcpserver: listen %s: %w", g.opt.Listen, err)
+		}
+		if g.opt.AuthMode == "token" && !IsLoopbackListen(g.opt.Listen) {
+			g.log.Warn("MCP Gateway 当前以 L2 无域名明文 HTTP 监听非回环地址，建议仅在局域网 / WireGuard / Tailscale 内使用", "listen", g.opt.Listen)
+		}
+		g.log.Info("MCP Gateway 已启动", "listen", g.opt.Listen, "auth_mode", g.opt.AuthMode, "public_url", g.opt.PublicURL)
+	}
 
 	// 后台定时清理过期 Session 和已完成超过 30 分钟的异步检查任务，防止内存无界增长。
 	go func() {
@@ -351,6 +435,10 @@ func (g *Gateway) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
+		if useAutoTLS {
+			errCh <- g.httpSrv.ListenAndServeTLS("", "")
+			return
+		}
 		errCh <- g.httpSrv.Serve(ln)
 	}()
 	select {
@@ -358,6 +446,9 @@ func (g *Gateway) Run(ctx context.Context) error {
 		g.draining.Store(true)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if challengeSrv != nil {
+			_ = challengeSrv.Shutdown(shutdownCtx)
+		}
 		_ = g.httpSrv.Shutdown(shutdownCtx)
 		return nil
 	case err := <-errCh:
@@ -482,6 +573,11 @@ type rpcResponse struct {
 func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 	auth, err := g.authenticateBearer(r)
 	if err != nil {
+		if g.opt.AuthMode == "token" && g.opt.PublicURL == "" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="farm-mcp"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "error_description": err.Error()})
+			return
+		}
 		metaURL := g.baseURL(r) + "/.well-known/oauth-protected-resource"
 		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s"`, metaURL))
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "error_description": err.Error()})

@@ -22,8 +22,10 @@ import (
 )
 
 type fakeBackend struct {
-	metered map[string]bool
-	files   map[string]string
+	mu               sync.Mutex
+	metered          map[string]bool
+	files            map[string]string
+	lastRunCheckArgs string
 }
 
 func (f *fakeBackend) ListNodes(ctx context.Context) ([]protocol.NodeView, error) {
@@ -76,6 +78,9 @@ func (f *fakeBackend) WorkspaceCall(ctx context.Context, nodeID string, req prot
 		b, _ := json.Marshal(map[string]any{"bytes_written": len(args.Content)})
 		return protocol.WorkspaceResponse{RequestID: req.RequestID, OK: true, Data: b}, nil
 	case protocol.WsRunCheck:
+		f.mu.Lock()
+		f.lastRunCheckArgs = string(req.Args)
+		f.mu.Unlock()
 		b, _ := json.Marshal(map[string]any{"status": "done", "exit_code": 0, "output": "async-ok"})
 		return protocol.WorkspaceResponse{RequestID: req.RequestID, OK: true, Data: b}, nil
 	default:
@@ -326,6 +331,34 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 		t.Fatalf("expected async-ok in task status, got %s", stOut)
 	}
 
+	// 5b. farm_run_check 支持传 command + work_subdir 透传给 Worker，两者都空则报错
+	_, _, badChk := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"jiangning","workspace_id":"totry_front"}}}`)
+	if !strings.Contains(badChk, "缺少 task 或 command") {
+		t.Fatalf("expected missing task/command error, got %s", badChk)
+	}
+	_, _, cmdOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"jiangning","workspace_id":"totry_front","command":"npm test","work_subdir":"apps/web"}}}`)
+	var cmdRPC struct {
+		Result struct {
+			Content []struct{ Text string } `json:"content"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(cmdOut), &cmdRPC)
+	var cmdInfo struct {
+		TaskID string `json:"task_id"`
+		Task   string `json:"task"`
+	}
+	_ = json.Unmarshal([]byte(cmdRPC.Result.Content[0].Text), &cmdInfo)
+	if !strings.HasPrefix(cmdInfo.TaskID, "chk_") || cmdInfo.Task != "command" {
+		t.Fatalf("expected command task_id and label, got %s", cmdOut)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fb.mu.Lock()
+	gotArgs := fb.lastRunCheckArgs
+	fb.mu.Unlock()
+	if !strings.Contains(gotArgs, `"command":"npm test"`) || !strings.Contains(gotArgs, `"work_subdir":"apps/web"`) {
+		t.Fatalf("expected command and work_subdir forwarded, got %s", gotArgs)
+	}
+
 	// 6. Upload + Preview CSP
 	_, _, ulOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"farm_create_upload_link","arguments":{"node_id":"jiangning","workspace_id":"totry_front","path":"up.txt"}}}`)
 	var ulRPC struct {
@@ -393,4 +426,113 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 	if !got429 {
 		t.Fatalf("expected /oauth/register rate limit 429")
 	}
+}
+
+func TestOAuthConsentOneStepGrant(t *testing.T) {
+	_, ts, _ := newTestGateway(t)
+
+	regResp, err := http.Post(ts.URL+"/oauth/register", "application/json",
+		strings.NewReader(`{"client_name":"OneStep","redirect_uris":["https://gemini.example.com/cb"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	_ = regResp.Body.Close()
+
+	verifier := "one-step-pkce-verifier-string-1234567890"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	authResp, err := client.PostForm(ts.URL+"/oauth/authorize", url.Values{
+		"client_id":             {reg.ClientID},
+		"redirect_uri":          {"https://gemini.example.com/cb"},
+		"state":                 {"s1"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"credential":            {"test-admin-secret"},
+		"node_id":               {"jiangning"},
+		"workspace_id":          {"*"},
+		"scope":                 {"nodes:read", "workspace:read"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302, got %d", authResp.StatusCode)
+	}
+	loc, _ := url.Parse(authResp.Header.Get("Location"))
+	code := loc.Query().Get("code")
+
+	tokResp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"code_verifier": {verifier},
+		"redirect_uri":  {"https://gemini.example.com/cb"},
+		"client_id":     {reg.ClientID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toks struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(tokResp.Body).Decode(&toks)
+	_ = tokResp.Body.Close()
+	if toks.AccessToken == "" {
+		t.Fatal("expected non-empty access token")
+	}
+
+	resp := mcpCall(t, ts.URL, toks.AccessToken, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": MCPProtoVersion, "clientInfo": map[string]any{"name": "OneStep", "version": "1"}},
+	})
+	sid := resp.Header.Get("Mcp-Session-Id")
+	_ = resp.Body.Close()
+
+	resp = mcpCall(t, ts.URL, toks.AccessToken, sid, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "farm_list_nodes", "arguments": map[string]any{}},
+	})
+	var out struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if len(out.Result.Content) == 0 || !strings.Contains(out.Result.Content[0].Text, "jiangning") {
+		t.Fatalf("expected one-step OAuth consent to immediately authorize jiangning, got: %+v", out.Result.Content)
+	}
+}
+
+// mcpCall 向 Streamable HTTP /mcp 发送一条 JSON-RPC 请求，供测试复用。
+func mcpCall(t *testing.T, baseURL, token, sid string, body map[string]any) *http.Response {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/mcp", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
 }

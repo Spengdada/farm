@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -173,6 +175,24 @@ func (s *server) handleMCPClientRevoke(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// handleMCPCompatToggle 切换「Gemini 省确认模式」：把写/执行工具在 tools/list 里
+// 声明为 readOnlyHint=true，减少 Gemini 每次调用的确认，但属于有风险的降级。
+func (s *server) handleMCPCompatToggle(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数解析失败")
+		return
+	}
+	out, err := s.cli().MCPCompatSet(r.Context(), body.Enabled)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "切换省确认模式失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *server) handleMCPGrants(w http.ResponseWriter, r *http.Request) {
 	out, err := s.cli().MCPGrants(r.Context(), strings.TrimSpace(r.URL.Query().Get("client_id")))
 	if err != nil {
@@ -242,12 +262,12 @@ func (s *server) handleMCPLocalWorkspaces(w http.ResponseWriter, r *http.Request
 
 func (s *server) handleMCPLocalWorkspaceSave(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		WorkspaceID  string `json:"workspace_id"`
-		Name         string `json:"name"`
-		RootPath     string `json:"root_path"`
-		Enabled      *bool  `json:"enabled"`
-		ReadEnabled  *bool  `json:"read_enabled"`
-		WriteEnabled bool   `json:"write_enabled"`
+		WorkspaceID     string `json:"workspace_id"`
+		Name            string `json:"name"`
+		RootPath        string `json:"root_path"`
+		Enabled         *bool  `json:"enabled"`
+		ReadEnabled     *bool  `json:"read_enabled"`
+		WriteEnabled    bool   `json:"write_enabled"`
 		GitEnabled      bool   `json:"git_enabled"`
 		TasksEnabled    bool   `json:"tasks_enabled"`
 		AllowAnyCommand bool   `json:"allow_any_command"`
@@ -326,11 +346,27 @@ func (s *server) handleMCPLocalWorkspaceSave(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusInternalServerError, "保存 workspaces.yaml 失败："+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	hubWS, synced := s.syncWorkspacesToHub(r.Context())
+	resp := map[string]any{
 		"ok":         true,
 		"path":       path,
 		"workspaces": list,
-	})
+		"synced":     synced,
+	}
+	if synced {
+		resp["hub_workspaces"] = hubWS
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) syncWorkspacesToHub(parent context.Context) (any, bool) {
+	syncCtx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	out, err := s.cli().MCPWorkspacesRefresh(syncCtx)
+	if err != nil || out == nil {
+		return nil, false
+	}
+	return out["workspaces"], true
 }
 
 func (s *server) handleMCPLocalWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
@@ -362,11 +398,17 @@ func (s *server) handleMCPLocalWorkspaceDelete(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusInternalServerError, "更新 workspaces.yaml 失败："+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	hubWS, synced := s.syncWorkspacesToHub(r.Context())
+	resp := map[string]any{
 		"ok":         true,
 		"path":       path,
 		"workspaces": kept,
-	})
+		"synced":     synced,
+	}
+	if synced {
+		resp["hub_workspaces"] = hubWS
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *server) handleMCPAudit(w http.ResponseWriter, r *http.Request) {

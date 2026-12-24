@@ -131,17 +131,43 @@ function openConfirm(opts) {
   return new Promise((resolve) => {
     if (state.confirm) settleConfirm(false);
     state.confirm = { resolve, requireText: opts.requireText || '', resolveOk: false };
+    const dlg = $('#confirm-dialog');
+    const tone = opts.tone || (opts.danger ? 'danger' : 'info');
+    dlg.dataset.tone = tone;
+    const iconUse = $('#cf-icon-svg use');
+    if (iconUse) iconUse.setAttribute('href', tone === 'info' ? '#i-shield-check' : '#i-alert');
     $('#cf-title').textContent = opts.title || '确认操作';
-    $('#cf-sub').textContent = opts.sub || '';
-    $('#cf-text').textContent = opts.text || '';
-    $('#cf-list').replaceChildren(...(opts.items || []).map(t => el('li', { text: t })));
+    const subEl = $('#cf-sub');
+    subEl.textContent = opts.sub || '';
+    subEl.hidden = !opts.sub;
+    const textEl = $('#cf-text');
+    textEl.textContent = opts.text || '';
+    textEl.hidden = !opts.text;
+    const calloutEl = $('#cf-callout');
+    if (calloutEl) {
+      const hasCallout = !!opts.callout;
+      calloutEl.hidden = !hasCallout;
+      if (hasCallout) {
+        const cObj = typeof opts.callout === 'string' ? { text: opts.callout } : opts.callout;
+        const ct = $('#cf-callout-title');
+        ct.textContent = cObj.title || '';
+        ct.hidden = !cObj.title;
+        $('#cf-callout-text').textContent = cObj.text || '';
+      }
+    }
+    const items = opts.items || [];
+    const listEl = $('#cf-list');
+    listEl.replaceChildren(...items.map(t => el('li', { text: t })));
+    listEl.hidden = items.length === 0;
     $('#cf-label').textContent = opts.inputLabel || '输入 ' + (opts.requireText || '') + ' 确认';
     $('#cf-input').value = '';
+    $('#cf-input').placeholder = opts.inputPlaceholder || (opts.requireText ? '请输入 ' + opts.requireText : '');
     $('#cf-field').hidden = !opts.requireText;
+    $('#cf-cancel').textContent = opts.cancelLabel || '取消';
     $('#cf-ok').textContent = opts.confirmLabel || '确认';
     $('#cf-ok').className = 'btn ' + (opts.danger ? 'danger' : 'primary');
     $('#cf-ok').disabled = !!opts.requireText;
-    $('#confirm-dialog').showModal();
+    dlg.showModal();
     setTimeout(() => (opts.requireText ? $('#cf-input') : $('#cf-ok')).focus(), 40);
   });
 }
@@ -1719,6 +1745,26 @@ function renderSessionInfo() {
   }
 }
 
+function updatePasswordStrength() {
+  const bars = $('#pw-strength-bars');
+  const text = $('#pw-strength-text');
+  if (!bars || !text) return;
+  const pw = $('#pw-new')?.value || '';
+  if (!pw) {
+    bars.dataset.level = '0';
+    text.textContent = '公网反代部署请避免弱口令';
+    return;
+  }
+  let score = 0;
+  if (pw.length >= 6) score++;
+  if (pw.length >= 10) score++;
+  if (/[a-z]/.test(pw) && /[A-Z0-9]/.test(pw)) score++;
+  if (/[^a-zA-Z0-9]/.test(pw) || pw.length >= 14) score++;
+  const labels = ['', '偏弱：建议至少 8 位并混用字母和数字', '一般：可增加长度或加入符号', '较强：满足日常公网使用', '很强：高强度登录口令'];
+  bars.dataset.level = String(Math.max(1, score));
+  text.textContent = pw.length < 6 ? '不足 6 位，无法保存' : (labels[score] || labels[1]);
+}
+
 async function changePassword(e) {
   e.preventDefault();
   const oldPw = $('#pw-old').value;
@@ -3011,6 +3057,15 @@ function bind() {
   });
   $('#st-reload').addEventListener('click', reloadHubConfig);
   $('#pw-form').addEventListener('submit', changePassword);
+  $('#pw-form').addEventListener('reset', () => setTimeout(updatePasswordStrength, 0));
+  $('#pw-new')?.addEventListener('input', updatePasswordStrength);
+  $('#st-go-hubs')?.addEventListener('click', () => setView('hubs'));
+  $$('[data-copy-cmd]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const cmd = btn.dataset.copyCmd || '';
+      if (cmd) copyText(cmd);
+    });
+  });
   $('#hub-change').addEventListener('click', openHubChange);
   $('#hc-os').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-os]');
@@ -3223,24 +3278,121 @@ async function boot() {
  * MCP 独立视图
  * -------------------------------------------------------------------------- */
 
-let mcpState = { tab: 'grants', status: null, clients: [], grants: [], workspaces: {}, localWS: [], localWSPath: '', localOS: '', audits: [], bound: false };
+const MCP_SCOPES = [
+  { id: 'nodes:read', label: '查看节点', risk: false },
+  { id: 'workspace:read', label: '查看工作区', risk: false },
+  { id: 'files:read', label: '读取文件', risk: false },
+  { id: 'files:search', label: '搜索代码', risk: false },
+  { id: 'git:read', label: 'Git 只读', risk: false },
+  { id: 'files:download', label: '下载/预览', risk: false },
+  { id: 'files:write', label: '写入/补丁', risk: true },
+  { id: 'git:write', label: 'Git 写入', risk: true },
+  { id: 'tasks:run', label: '运行检查', risk: true },
+  { id: 'files:upload', label: '文件上传', risk: true },
+];
+const MCP_RISK_SET = new Set(MCP_SCOPES.filter(s => s.risk).map(s => s.id));
+const MCP_SCOPE_LABEL = new Map(MCP_SCOPES.map(s => [s.id, s.label]));
+const MCP_PRESETS = {
+  readonly: ['nodes:read', 'workspace:read', 'files:read', 'files:search', 'git:read', 'files:download'],
+  dev: ['nodes:read', 'workspace:read', 'files:read', 'files:search', 'git:read', 'files:download', 'files:write', 'tasks:run'],
+  full: MCP_SCOPES.map(s => s.id),
+};
+
+let mcpState = {
+  wsMode: 'hub',
+  status: null,
+  clients: [],
+  grants: [],
+  workspaces: {},
+  localWS: [],
+  localWSPath: '',
+  localOS: '',
+  audits: [],
+  auditResult: '',
+  bound: false,
+  grantPanelOpen: false,
+  wsEditorOpen: false,
+  guideOpen: false,
+  guideTouched: false,
+  nodeFilter: 'all',
+  nodeSearch: '',
+};
+
+function setMCPGrantPanel(open) {
+  mcpState.grantPanelOpen = !!open;
+  const drawer = document.getElementById('mcp-grant-drawer');
+  const scrim = document.getElementById('mcp-scrim');
+  if (drawer) drawer.hidden = !mcpState.grantPanelOpen;
+  if (scrim) scrim.hidden = !mcpState.grantPanelOpen;
+  const btn = document.getElementById('mcp-grant-toggle');
+  if (btn) btn.setAttribute('aria-expanded', String(mcpState.grantPanelOpen));
+}
+
+function setMCPGuide(open, userTriggered = false) {
+  if (userTriggered) mcpState.guideTouched = true;
+  mcpState.guideOpen = !!open;
+  const panel = document.getElementById('mcp-guide-panel');
+  if (panel) panel.hidden = !mcpState.guideOpen;
+  const btn = document.getElementById('mcp-guide-toggle');
+  if (btn) btn.setAttribute('aria-expanded', String(mcpState.guideOpen));
+}
+
+function setMCPWsMode(mode) {
+  mcpState.wsMode = mode === 'local' ? 'local' : 'hub';
+  document.querySelectorAll('#mcp-ws-mode [data-ws-mode]').forEach(b => {
+    b.setAttribute('aria-selected', b.dataset.wsMode === mcpState.wsMode ? 'true' : 'false');
+  });
+  document.querySelectorAll('.mcp-ws-pane[data-ws-pane]').forEach(p => {
+    p.hidden = p.dataset.wsPane !== mcpState.wsMode;
+  });
+}
+
+function setMCPWsEditor(open) {
+  mcpState.wsEditorOpen = !!open;
+  const editor = document.getElementById('mcp-ws-editor');
+  if (editor) editor.hidden = !mcpState.wsEditorOpen;
+  if (mcpState.wsEditorOpen) setMCPWsMode('local');
+  const btn = document.getElementById('mcp-ws-toggle');
+  if (btn) {
+    btn.setAttribute('aria-expanded', String(mcpState.wsEditorOpen));
+    btn.classList.toggle('primary', !mcpState.wsEditorOpen);
+    btn.innerHTML = mcpState.wsEditorOpen ? '收起' : '<svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>添加';
+  }
+}
+
+function applyMCPNodeFilter() {
+  const q = (mcpState.nodeSearch || '').trim().toLowerCase();
+  const nf = mcpState.nodeFilter || 'all';
+  document.querySelectorAll('#mcp-grant-nodes .mcp-node-chip').forEach(chip => {
+    const isAll = chip.dataset.nodeId === '*';
+    if (isAll) {
+      chip.hidden = !!q && !'全部节点*'.includes(q);
+      return;
+    }
+    let ok = true;
+    if (nf === 'online') ok = chip.dataset.online === '1';
+    else if (nf === 'windows') ok = chip.dataset.os === 'windows';
+    else if (nf === 'linux') ok = chip.dataset.os === 'linux';
+    if (ok && q) ok = (chip.dataset.search || '').includes(q);
+    chip.hidden = !ok;
+  });
+}
 
 function bindMCP() {
   if (mcpState.bound) return;
   mcpState.bound = true;
-  document.querySelectorAll('#mcp-tabs [data-mcp-tab]').forEach(btn => {
+  document.querySelectorAll('#mcp-ws-mode [data-ws-mode]').forEach(btn => {
+    btn.addEventListener('click', () => setMCPWsMode(btn.dataset.wsMode));
+  });
+  const guideToggle = document.getElementById('mcp-guide-toggle');
+  if (guideToggle) guideToggle.addEventListener('click', () => setMCPGuide(!mcpState.guideOpen, true));
+  const guideClose = document.getElementById('mcp-guide-close');
+  if (guideClose) guideClose.addEventListener('click', () => setMCPGuide(false, true));
+  document.querySelectorAll('#mcp-guide-panel [data-copy-target]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const tab = btn.dataset.mcpTab;
-      mcpState.tab = tab;
-      document.querySelectorAll('#mcp-tabs [data-mcp-tab]').forEach(b => {
-        b.setAttribute('aria-selected', b.dataset.mcpTab === tab ? 'true' : 'false');
-      });
-      document.querySelectorAll('.mcp-pane').forEach(p => {
-        p.hidden = p.dataset.mcpPane !== tab;
-      });
-      if (tab === 'audit') loadMCPAudit();
-      if (tab === 'grants') renderMCPGrants();
-      if (tab === 'workspaces') renderMCPLocalWorkspaces();
+      const target = document.getElementById(btn.dataset.copyTarget);
+      const txt = (target?.textContent || '').trim();
+      if (txt) copyText(txt);
     });
   });
   const wsSave = document.getElementById('mcp-ws-save');
@@ -3263,12 +3415,57 @@ function bindMCP() {
       });
       mcpState.localWS = res?.workspaces || [];
       mcpState.localWSPath = res?.path || mcpState.localWSPath;
+      if (res?.hub_workspaces) {
+        mcpState.workspaces = res.hub_workspaces;
+        renderMCPWorkspaces();
+        renderMCPStatus();
+      }
+      setMCPWsEditor(false);
       renderMCPLocalWorkspaces();
-      toast('已保存本机 workspaces.yaml（重启/重连 Agent 后上报到 Hub）');
+      toast(res?.synced ? '已保存并热同步至 Hub' : '已保存本机工作区，Agent 将在 15 秒内自动同步');
     } catch (e) { toast('保存失败：' + e.message); }
   });
+  const wsToggle = document.getElementById('mcp-ws-toggle');
+  if (wsToggle) wsToggle.addEventListener('click', () => setMCPWsEditor(!mcpState.wsEditorOpen));
+  const wsCancel = document.getElementById('mcp-ws-cancel');
+  if (wsCancel) wsCancel.addEventListener('click', () => setMCPWsEditor(false));
   const refreshBtn = document.getElementById('mcp-refresh');
   if (refreshBtn) refreshBtn.addEventListener('click', () => loadMCP());
+  const compatBtn = document.getElementById('mcp-compat-toggle');
+  if (compatBtn) compatBtn.addEventListener('click', async () => {
+    const on = !!mcpState.status?.gemini_compat_readonly;
+    if (!on) {
+      const ok = await openConfirm({
+        title: '开启 Gemini 省确认模式',
+        sub: '仅放宽客户端工具注解 · 服务端权限边界不变',
+        tone: 'warn',
+        danger: true,
+        text: '开启后，写文件、打补丁、执行检查与上传链接这 4 个工具会对外声明为只读（readOnlyHint: true），以减少 Gemini 端的逐次「允许」确认。',
+        callout: {
+          title: '高风险提示',
+          text: 'AI 可能在没有人工逐次点击确认的情况下直接修改工作区文件或执行检查命令。',
+        },
+        items: [
+          '服务端 OAuth Scope、工作区白名单、敏感路径拦截与审计记录仍严格生效',
+          '开启后请在 Gemini 端重新连接或刷新 MCP 工具列表以拉取新注解',
+          '随时可在本页一键关闭，立即恢复写入操作的逐次确认',
+        ],
+        confirmLabel: '确认开启',
+      });
+      if (!ok) return;
+    }
+    compatBtn.disabled = true;
+    try {
+      const res = await api('POST', '/api/mcp/compat', { enabled: !on });
+      if (mcpState.status) mcpState.status.gemini_compat_readonly = !!res?.gemini_compat_readonly;
+      renderMCPStatus();
+      toast(res?.gemini_compat_readonly ? '已开启省确认模式：Gemini 端请重新连接或刷新工具列表' : '已关闭省确认模式，写操作恢复如实标注');
+    } catch (e) {
+      toast('切换失败：' + e.message, 'err');
+    } finally {
+      compatBtn.disabled = false;
+    }
+  });
   const wsSyncBtn = document.getElementById('mcp-ws-sync');
   if (wsSyncBtn) wsSyncBtn.addEventListener('click', async () => {
     wsSyncBtn.disabled = true;
@@ -3288,15 +3485,38 @@ function bindMCP() {
   });
   const auditGo = document.getElementById('mcp-audit-go');
   if (auditGo) auditGo.addEventListener('click', () => loadMCPAudit());
+  const auditNode = document.getElementById('mcp-audit-node');
+  if (auditNode) auditNode.addEventListener('change', () => loadMCPAudit());
+  const auditClient = document.getElementById('mcp-audit-client');
+  if (auditClient) auditClient.addEventListener('change', () => loadMCPAudit());
+  document.querySelectorAll('#mcp-audit-result [data-res]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      mcpState.auditResult = btn.dataset.res || '';
+      document.querySelectorAll('#mcp-audit-result [data-res]').forEach(b => {
+        b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+      });
+      renderMCPAuditRows();
+    });
+  });
+  const grantClient = document.getElementById('mcp-grant-client');
+  if (grantClient) grantClient.addEventListener('change', updateMCPGrantSummary);
+  const grantUser = document.getElementById('mcp-grant-user');
+  if (grantUser) grantUser.addEventListener('change', updateMCPGrantSummary);
+  const grantWs = document.getElementById('mcp-grant-ws');
+  if (grantWs) {
+    grantWs.addEventListener('input', updateMCPGrantSummary);
+    grantWs.addEventListener('change', updateMCPGrantSummary);
+  }
   const grantAdd = document.getElementById('mcp-grant-add');
   if (grantAdd) grantAdd.addEventListener('click', async () => {
     const client_id = (document.getElementById('mcp-grant-client')?.value || '').trim();
     const user_id = (document.getElementById('mcp-grant-user')?.value || 'operator').trim() || 'operator';
     const workspace_id = (document.getElementById('mcp-grant-ws')?.value || '*').trim() || '*';
-    const scope = (document.getElementById('mcp-grant-scope')?.value || '').trim();
+    const scopes = Array.from(document.querySelectorAll('#mcp-grant-scopes input[type=checkbox]:checked')).map(el => el.value);
+    const scope = scopes.join(' ');
     const node_ids = Array.from(document.querySelectorAll('#mcp-grant-nodes input[type=checkbox]:checked')).map(el => el.value);
     if (!client_id || !node_ids.length || !scope) {
-      toast('请选择客户端、至少一个节点并填写 Scope');
+      toast('请选择客户端、至少一个节点并勾选权限 Scope', 'err');
       return;
     }
     try {
@@ -3304,19 +3524,168 @@ function bindMCP() {
         await api('POST', '/api/mcp/grants', { client_id, user_id, node_id, workspace_id, scope });
       }
       toast(`已为 ${node_ids.length} 个节点添加授权`);
+      setMCPGrantPanel(false);
       await loadMCP();
-    } catch (e) { toast('添加授权失败：' + e.message); }
+    } catch (e) { toast('添加授权失败：' + e.message, 'err'); }
   });
   const grantRO = document.getElementById('mcp-grant-ro');
-  if (grantRO) grantRO.addEventListener('click', () => {
-    const el = document.getElementById('mcp-grant-scope');
-    if (el) el.value = 'nodes:read workspace:read files:read files:search git:read';
-  });
+  if (grantRO) grantRO.addEventListener('click', () => setMCPScopePreset('readonly'));
+  const grantDev = document.getElementById('mcp-grant-dev');
+  if (grantDev) grantDev.addEventListener('click', () => setMCPScopePreset('dev'));
   const grantAll = document.getElementById('mcp-grant-all');
-  if (grantAll) grantAll.addEventListener('click', () => {
-    const el = document.getElementById('mcp-grant-scope');
-    if (el) el.value = 'nodes:read workspace:read files:read files:search git:read files:write git:write tasks:run files:upload files:download';
+  if (grantAll) grantAll.addEventListener('click', () => setMCPScopePreset('full'));
+  const grantToggle = document.getElementById('mcp-grant-toggle');
+  if (grantToggle) grantToggle.addEventListener('click', () => setMCPGrantPanel(!mcpState.grantPanelOpen));
+  const grantQuickAdd = document.getElementById('mcp-grant-quick-add');
+  if (grantQuickAdd) grantQuickAdd.addEventListener('click', () => setMCPGrantPanel(true));
+  const grantCancel = document.getElementById('mcp-grant-cancel');
+  if (grantCancel) grantCancel.addEventListener('click', () => setMCPGrantPanel(false));
+  const grantClose = document.getElementById('mcp-grant-close');
+  if (grantClose) grantClose.addEventListener('click', () => setMCPGrantPanel(false));
+  const mcpScrim = document.getElementById('mcp-scrim');
+  if (mcpScrim) mcpScrim.addEventListener('click', () => setMCPGrantPanel(false));
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && mcpState.grantPanelOpen) setMCPGrantPanel(false);
   });
+  document.querySelectorAll('#mcp-node-os-filter [data-nf]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      mcpState.nodeFilter = btn.dataset.nf || 'all';
+      document.querySelectorAll('#mcp-node-os-filter [data-nf]').forEach(b => {
+        b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+      });
+      applyMCPNodeFilter();
+    });
+  });
+  const nodeSearch = document.getElementById('mcp-node-search');
+  if (nodeSearch) nodeSearch.addEventListener('input', () => {
+    mcpState.nodeSearch = nodeSearch.value || '';
+    applyMCPNodeFilter();
+  });
+  const nodesOnline = document.getElementById('mcp-nodes-online');
+  if (nodesOnline) nodesOnline.addEventListener('click', () => {
+    const onlineIds = new Set((state.overview?.nodes || [])
+      .filter(n => n.conn_status === 'ONLINE' && !n.stale)
+      .map(n => n.node_id || n.id));
+    document.querySelectorAll('#mcp-grant-nodes input[type=checkbox]').forEach(cb => {
+      cb.checked = cb.value !== '*' && onlineIds.has(cb.value);
+    });
+    updateMCPGrantSummary();
+  });
+  const nodesClear = document.getElementById('mcp-nodes-clear');
+  if (nodesClear) nodesClear.addEventListener('click', () => {
+    document.querySelectorAll('#mcp-grant-nodes input[type=checkbox]').forEach(cb => { cb.checked = false; });
+    updateMCPGrantSummary();
+  });
+  renderMCPScopePicker();
+  updateMCPGrantSummary();
+}
+
+function mcpNodeLabel(nodeID) {
+  if (nodeID === '*') return '全部节点 (*)';
+  const node = (state.overview?.nodes || []).find(n => (n.node_id || n.id) === nodeID);
+  const alias = node ? (node.alias || node.name || '') : '';
+  return alias && alias !== nodeID ? `${alias} (${nodeID})` : nodeID;
+}
+
+function mcpGrantIsRisk(g) {
+  if (g.node_id === '*' || g.workspace_id === '*' || g.scope === '*') return true;
+  return String(g.scope || '').split(/\s+/).some(s => MCP_RISK_SET.has(s));
+}
+
+function renderMCPScopePicker() {
+  const wrap = document.getElementById('mcp-grant-scopes');
+  if (!wrap) return;
+  const existing = wrap.querySelectorAll('input[type=checkbox]');
+  if (existing.length) return;
+  const defSet = new Set(MCP_PRESETS.readonly);
+  const mkPill = s => `<label class="mcp-scope-pill${s.risk ? ' risk' : ''}" title="${mcpEsc(s.label)} · ${mcpEsc(s.id)}">
+    <input type="checkbox" name="mcp-grant-scope" value="${mcpEsc(s.id)}"${defSet.has(s.id) ? ' checked' : ''}>
+    <span>${mcpEsc(s.label)}</span>
+  </label>`;
+  const readScopes = MCP_SCOPES.filter(s => !s.risk);
+  const riskScopes = MCP_SCOPES.filter(s => s.risk);
+  wrap.innerHTML = `
+    <div class="mcp-scope-group">
+      <div class="mcp-scope-group-title">只读权限</div>
+      <div class="mcp-scope-chips">${readScopes.map(mkPill).join('')}</div>
+    </div>
+    <div class="mcp-scope-group risk">
+      <div class="mcp-scope-group-title">写入与执行 · 高风险</div>
+      <div class="mcp-scope-chips">${riskScopes.map(mkPill).join('')}</div>
+    </div>`;
+  wrap.querySelectorAll('input[type=checkbox]').forEach(cb => {
+    cb.addEventListener('change', updateMCPGrantSummary);
+  });
+}
+
+function syncMCPScopePresetUI(selectedScopes) {
+  const selSet = new Set(selectedScopes);
+  document.querySelectorAll('.mcp-scope-presets [data-preset]').forEach(btn => {
+    const list = MCP_PRESETS[btn.dataset.preset] || [];
+    const match = list.length === selSet.size && list.every(s => selSet.has(s));
+    btn.setAttribute('aria-selected', String(match));
+  });
+}
+
+function setMCPScopePreset(presetKey) {
+  renderMCPScopePicker();
+  const set = new Set(MCP_PRESETS[presetKey] || []);
+  document.querySelectorAll('#mcp-grant-scopes input[type=checkbox]').forEach(cb => {
+    cb.checked = set.has(cb.value);
+  });
+  updateMCPGrantSummary();
+}
+
+function updateMCPGrantSummary() {
+  const sumEl = document.getElementById('mcp-grant-summary');
+  if (!sumEl) return;
+  const clientSel = document.getElementById('mcp-grant-client');
+  const clientId = (clientSel?.value || '').trim();
+  const clientLabel = clientId
+    ? (mcpState.clients.find(c => c.client_id === clientId)?.client_name || clientId)
+    : '';
+  const userId = (document.getElementById('mcp-grant-user')?.value || 'operator').trim() || 'operator';
+  const wsId = (document.getElementById('mcp-grant-ws')?.value || '*').trim() || '*';
+  const nodes = Array.from(document.querySelectorAll('#mcp-grant-nodes input[type=checkbox]:checked')).map(el => el.value);
+  const scopes = Array.from(document.querySelectorAll('#mcp-grant-scopes input[type=checkbox]:checked')).map(el => el.value);
+  syncMCPScopePresetUI(scopes);
+  const cntEl = document.getElementById('mcp-scope-count');
+  if (cntEl) cntEl.textContent = `已选 ${scopes.length} 项`;
+  document.querySelectorAll('#mcp-grant-ws-chips [data-ws-chip]').forEach(btn => {
+    btn.setAttribute('aria-pressed', btn.dataset.wsChip === wsId ? 'true' : 'false');
+  });
+
+  const previewBox = document.getElementById('mcp-grant-preview');
+  const previewRisk = document.getElementById('mcp-preview-risk');
+  const previewGrid = document.getElementById('mcp-preview-grid');
+  const nodeDesc = !nodes.length
+    ? '未选择'
+    : (nodes.includes('*') ? '全部节点 (*)' : (nodes.length === 1 ? mcpNodeLabel(nodes[0]) : `${nodes.length} 台节点`));
+  const wsDesc = wsId === '*' ? '全部工作区 (*)' : wsId;
+  const riskCnt = scopes.filter(s => MCP_RISK_SET.has(s)).length;
+  const hasRisk = nodes.includes('*') || wsId === '*' || riskCnt > 0;
+  if (previewBox) previewBox.classList.toggle('is-risk', hasRisk);
+  if (previewRisk) {
+    previewRisk.className = 'badge ' + (riskCnt > 0 ? 'warn' : hasRisk ? 'warn' : 'info');
+    previewRisk.textContent = riskCnt > 0 ? `含写入/执行 (${riskCnt} 项)` : (hasRisk ? '含通配范围' : '最小只读');
+  }
+  if (previewGrid) {
+    previewGrid.innerHTML = `
+      <div class="mcp-preview-cell"><span>客户端与身份</span><b>${mcpEsc(clientLabel || '未选择')} · ${mcpEsc(userId)}</b></div>
+      <div class="mcp-preview-cell"><span>目标节点</span><b>${mcpEsc(nodeDesc)}</b></div>
+      <div class="mcp-preview-cell"><span>工作区范围</span><b>${mcpEsc(wsDesc)}</b></div>
+      <div class="mcp-preview-cell"><span>权限项</span><b>${scopes.length} 项（只读 ${scopes.length - riskCnt} / 写入 ${riskCnt}）</b></div>`;
+  }
+
+  if (!clientId || !nodes.length || !scopes.length) {
+    const missing = [];
+    if (!clientId) missing.push('客户端');
+    if (!nodes.length) missing.push('目标节点');
+    if (!scopes.length) missing.push('权限 Scope');
+    sumEl.textContent = `请选择${missing.join('、')}后点击添加`;
+    return;
+  }
+  sumEl.textContent = `将为「${clientLabel}」(${userId}) 授予 ${nodeDesc} / ${wsDesc} 的 ${scopes.length} 项权限${hasRisk ? '（含高风险/通配权限）' : ''}`;
 }
 
 function mcpEsc(s) {
@@ -3361,7 +3730,9 @@ async function loadMCP() {
     renderMCPGrants();
     renderMCPLocalWorkspaces();
     renderMCPWorkspaces();
-    if (mcpState.tab === 'audit') await loadMCPAudit();
+    syncMCPAuditFilters();
+    if (!mcpState.guideTouched) setMCPGuide(!st?.enabled, false);
+    await loadMCPAudit();
   } catch (err) {
     badge.className = 'badge mute';
     badge.textContent = '未启用 / 离线';
@@ -3387,6 +3758,9 @@ function renderMCPStatus() {
   if (el('mcp-kpi-active')) el('mcp-kpi-active').textContent = String(st.active_clients ?? 0);
   if (el('mcp-kpi-grants')) el('mcp-kpi-grants').textContent = String(activeGrants);
   if (el('mcp-kpi-ws')) el('mcp-kpi-ws').textContent = String(wsTotal);
+  if (el('mcp-tab-cnt-grants')) el('mcp-tab-cnt-grants').textContent = String(activeGrants);
+  if (el('mcp-tab-cnt-ws')) el('mcp-tab-cnt-ws').textContent = String(wsTotal);
+  if (el('mcp-tab-cnt-clients')) el('mcp-tab-cnt-clients').textContent = String(st.total_clients ?? 0);
 
   const endpoint = st.public_url ? String(st.public_url).replace(/\/$/, '') + '/mcp' : '';
   if (el('mcp-endpoint')) el('mcp-endpoint').textContent = endpoint || '未配置 public_url';
@@ -3394,6 +3768,61 @@ function renderMCPStatus() {
   if (el('mcp-listen')) el('mcp-listen').textContent = st.listen || '127.0.0.1:18080';
   if (el('mcp-preview')) el('mcp-preview').textContent = st.preview_origin || '同源沙箱隔离';
   if (el('mcp-hint')) el('mcp-hint').hidden = enabled;
+
+  // Gemini 省确认模式：开关状态 + 按钮文案 + 风险徽标。
+  const compatOn = !!st.gemini_compat_readonly;
+  const compatPanel = el('mcp-compat-panel');
+  if (compatPanel) compatPanel.dataset.state = compatOn ? 'on' : 'off';
+  const compatIconUse = document.querySelector('#mcp-compat-icon-svg use');
+  if (compatIconUse) compatIconUse.setAttribute('href', compatOn ? '#i-alert' : '#i-shield-check');
+  const compatBadge = el('mcp-compat-badge');
+  if (compatBadge) {
+    compatBadge.className = 'badge ' + (compatOn ? 'warn' : 'mute');
+    compatBadge.textContent = compatOn ? '已开启 · 高风险' : '未开启';
+  }
+  const compatNote = el('mcp-compat-note');
+  if (compatNote) {
+    compatNote.textContent = compatOn
+      ? 'AI 可直接写入与执行检查，请确保工作区授权受控'
+      : '默认如实声明写操作，每次改动由客户端确认';
+  }
+  const compatStrip = el('mcp-compat-active-strip');
+  if (compatStrip) compatStrip.hidden = !compatOn;
+  const compatDetails = el('mcp-compat-details');
+  if (compatDetails && compatOn) compatDetails.open = false;
+  const compatBtn = el('mcp-compat-toggle');
+  if (compatBtn) {
+    compatBtn.textContent = compatOn ? '关闭省确认模式' : '开启省确认模式';
+    compatBtn.classList.toggle('danger-outline', !compatOn);
+    compatBtn.classList.toggle('primary', compatOn);
+  }
+
+  // 自动识别 3 档接入模式并同步引导卡片高亮
+  let tier = st.tier || 'local';
+  if (!st.tier) {
+    if (enabled && /^https:\/\//i.test(endpoint)) tier = 'domain';
+    else if (enabled) tier = 'token';
+  }
+  let tierText = 'L1 纯本机 · Stdio';
+  let tierCls = 'ok';
+  if (tier === 'domain') {
+    tierText = st.auto_tls ? 'L3 有域名 · 自动 HTTPS' : 'L3 有域名 · OAuth 2.1';
+    tierCls = 'info';
+  } else if (tier === 'token') {
+    tierText = 'L2 无域名 · Token';
+    tierCls = 'warn';
+  }
+  const tierBadge = el('mcp-tier-badge');
+  if (tierBadge) {
+    tierBadge.className = 'badge ' + tierCls;
+    tierBadge.textContent = tierText;
+  }
+  if (el('mcp-guide-domain-cmd') && endpoint) {
+    el('mcp-guide-domain-cmd').textContent = endpoint;
+  }
+  document.querySelectorAll('#mcp-guide-panel .mcp-guide-card').forEach(card => {
+    card.dataset.active = card.dataset.tier === tier ? 'true' : 'false';
+  });
 }
 
 function renderMCPClients() {
@@ -3401,25 +3830,30 @@ function renderMCPClients() {
   if (!body) return;
   const list = mcpState.clients || [];
   if (!list.length) {
-    body.innerHTML = '<tr><td colspan="5" class="mcp-empty">暂无已授权客户端</td></tr>';
+    body.innerHTML = '<div class="mcp-empty">暂无已授权客户端</div>';
     return;
   }
   body.innerHTML = list.map(c => {
-    const uris = Array.isArray(c.redirect_uris) ? c.redirect_uris.join(', ') : '—';
+    const uris = Array.isArray(c.redirect_uris) ? c.redirect_uris.filter(Boolean) : [];
+    const uriHtml = uris.length
+      ? `<div class="mcp-uri-list">${uris.map(u => `<div class="mcp-uri-chip">${mcpEsc(u)}</div>`).join('')}</div>`
+      : '';
     const badge = c.disabled ? '<span class="badge err">已禁用</span>' : '<span class="badge ok">正常</span>';
     const toggleLabel = c.disabled ? '启用' : '禁用';
-    return `<tr>
-      <td><div><b>${mcpEsc(c.client_name || 'MCP Client')}</b></div><div class="mcp-sub">${mcpEsc(c.client_id)}</div></td>
-      <td>${badge}</td>
-      <td title="${mcpEsc(uris)}">${mcpEsc(uris.length > 42 ? uris.slice(0, 42) + '…' : uris)}</td>
-      <td>${mcpEsc(mcpFmtTime(c.updated_at))}</td>
-      <td class="mcp-col-act">
+    return `<article class="mcp-client-card">
+      <div class="mcp-client-top">
+        <div style="min-width:0">
+          <div class="mcp-client-name-row"><b>${mcpEsc(c.client_name || 'MCP Client')}</b>${badge}</div>
+          <div class="mcp-sub">${mcpEsc(c.client_id)}</div>
+        </div>
         <div class="mcp-act-group">
           <button class="btn sm" data-mcp-toggle="${mcpEsc(c.client_id)}" data-mcp-dis="${c.disabled ? '0' : '1'}">${toggleLabel}</button>
-          <button class="btn sm" data-mcp-revoke="${mcpEsc(c.client_id)}">撤销令牌</button>
+          <button class="btn sm danger-outline" data-mcp-revoke="${mcpEsc(c.client_id)}">撤销令牌</button>
         </div>
-      </td>
-    </tr>`;
+      </div>
+      ${uriHtml}
+      <div class="mcp-client-meta"><span>最近更新 ${mcpEsc(mcpFmtTime(c.updated_at))}</span></div>
+    </article>`;
   }).join('');
 
   body.querySelectorAll('[data-mcp-toggle]').forEach(btn => {
@@ -3430,17 +3864,23 @@ function renderMCPClients() {
         await api('POST', `/api/mcp/clients/${encodeURIComponent(id)}/toggle`, { disabled });
         toast(disabled ? '客户端已禁用并撤销令牌' : '客户端已启用');
         loadMCP();
-      } catch (e) { toast('操作失败：' + e.message); }
+      } catch (e) { toast('操作失败：' + e.message, 'err'); }
     });
   });
   body.querySelectorAll('[data-mcp-revoke]').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        btn.textContent = '确认撤销全部令牌';
+        setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = ''; btn.textContent = '撤销令牌'; } }, 4000);
+        return;
+      }
       const id = btn.dataset.mcpRevoke;
       try {
         await api('POST', `/api/mcp/clients/${encodeURIComponent(id)}/revoke`);
         toast('已撤销该客户端全部令牌');
         loadMCP();
-      } catch (e) { toast('撤销失败：' + e.message); }
+      } catch (e) { toast('撤销失败：' + e.message, 'err'); }
     });
   });
 }
@@ -3467,14 +3907,18 @@ function renderMCPGrants() {
       return String(a.alias || a.node_id || '').localeCompare(String(b.alias || b.node_id || ''), 'zh-CN');
     });
     const chips = [
-      `<label class="mcp-node-chip"><input type="checkbox" value="*" ${prevChecked.has('*') ? 'checked' : ''}><span>全部节点</span><small>*</small></label>`,
+      `<label class="mcp-node-chip" data-node-id="*"><input type="checkbox" value="*" ${prevChecked.has('*') ? 'checked' : ''}><span>全部节点</span><small>*</small></label>`,
     ].concat(fleet.map(n => {
       const id = n.node_id || n.id || '';
       const name = n.alias || id;
-      const dotCls = n.conn_status === 'ONLINE' && !n.stale ? 'on' : (n.stale ? 'warn' : 'off');
-      return `<label class="mcp-node-chip" title="${mcpEsc(name)} (${mcpEsc(id)})"><input type="checkbox" value="${mcpEsc(id)}" ${prevChecked.has(id) ? 'checked' : ''}><i class="mcp-node-dot ${dotCls}" aria-hidden="true"></i><span>${mcpEsc(name)}</span>${name !== id ? `<small>${mcpEsc(id)}</small>` : ''}</label>`;
+      const online = n.conn_status === 'ONLINE' && !n.stale;
+      const dotCls = online ? 'on' : (n.stale ? 'warn' : 'off');
+      const osVal = String(n.os || '').toLowerCase().includes('win') ? 'windows' : (String(n.os || '').toLowerCase().includes('linux') ? 'linux' : '');
+      const searchKey = `${name} ${id} ${osVal}`.toLowerCase();
+      return `<label class="mcp-node-chip" data-node-id="${mcpEsc(id)}" data-online="${online ? '1' : '0'}" data-os="${mcpEsc(osVal)}" data-search="${mcpEsc(searchKey)}" title="${mcpEsc(name)} (${mcpEsc(id)})"><input type="checkbox" value="${mcpEsc(id)}" ${prevChecked.has(id) ? 'checked' : ''}><i class="mcp-node-dot ${dotCls}" aria-hidden="true"></i><span>${mcpEsc(name)}</span>${name !== id ? `<small>${mcpEsc(id)}</small>` : ''}</label>`;
     }));
     nodesWrap.innerHTML = chips.join('');
+    applyMCPNodeFilter();
     nodesWrap.querySelectorAll('input[type=checkbox]').forEach(cb => {
       cb.addEventListener('change', () => {
         if (cb.value === '*' && cb.checked) {
@@ -3483,53 +3927,101 @@ function renderMCPGrants() {
           const allCb = nodesWrap.querySelector('input[value="*"]');
           if (allCb) allCb.checked = false;
         }
+        updateMCPGrantSummary();
       });
     });
   }
+  renderMCPScopePicker();
   const wsInput = document.getElementById('mcp-grant-ws');
-  const wsList = document.getElementById('mcp-grant-ws-list');
-  if (wsList) {
+  const wsChips = document.getElementById('mcp-grant-ws-chips');
+  if (wsChips) {
     const seen = new Set();
     Object.values(mcpState.workspaces || {}).forEach(arr => {
       (Array.isArray(arr) ? arr : []).forEach(w => { if (w?.workspace_id) seen.add(w.workspace_id); });
     });
-    const opts = Array.from(seen);
-    wsList.innerHTML = opts.length
-      ? ['<option value="*"></option>'].concat(opts.map(v => `<option value="${mcpEsc(v)}"></option>`)).join('')
-      : '';
-    if (wsInput) {
-      if (opts.length) wsInput.setAttribute('list', 'mcp-grant-ws-list');
-      else wsInput.removeAttribute('list');
-    }
+    const curWs = (wsInput?.value || '*').trim() || '*';
+    const opts = ['*', ...Array.from(seen)];
+    wsChips.innerHTML = opts.map(v => {
+      const label = v === '*' ? '全部工作区 (*)' : v;
+      return `<button type="button" class="mcp-ws-quick-chip" data-ws-chip="${mcpEsc(v)}" aria-pressed="${curWs === v ? 'true' : 'false'}">${mcpEsc(label)}</button>`;
+    }).join('');
+    wsChips.querySelectorAll('[data-ws-chip]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (wsInput) wsInput.value = btn.dataset.wsChip || '*';
+        updateMCPGrantSummary();
+      });
+    });
   }
+  updateMCPGrantSummary();
   const body = document.getElementById('mcp-grants-body');
   if (!body) return;
   const list = (mcpState.grants || []).filter(g => !g.revoked_at || String(g.revoked_at).startsWith('0001'));
   if (!list.length) {
-    body.innerHTML = '<tr><td colspan="5" class="mcp-empty">暂无授权记录（默认零权限，请先在上方添加授权）</td></tr>';
+    body.innerHTML = '<tr><td colspan="5" class="mcp-empty">暂无授权记录（默认零权限，请点击「新增授权」配置）</td></tr>';
     return;
   }
   const clientMap = new Map((mcpState.clients || []).map(c => [c.client_id, c.client_name || 'MCP Client']));
   const nodeMap = new Map((state.overview?.nodes || []).map(n => [n.node_id, n.alias || n.node_id]));
   body.innerHTML = list.map(g => {
-    const scopes = String(g.scope || '').split(/\s+/).filter(Boolean).map(s => `<span class="badge info">${mcpEsc(s)}</span>`).join(' ');
+    const risk = mcpGrantIsRisk(g);
+    const rawScopes = String(g.scope || '').split(/\s+/).filter(Boolean);
+    const scopeSet = new Set(rawScopes);
+    const matchPreset = key => {
+      const p = MCP_PRESETS[key] || [];
+      return p.length === scopeSet.size && p.every(s => scopeSet.has(s));
+    };
+    const riskCnt = rawScopes.filter(s => s === '*' || MCP_RISK_SET.has(s)).length;
+    const readCnt = rawScopes.length - riskCnt;
+    let tierBadge = `<span class="badge ${riskCnt ? 'warn' : 'info'}">自定义权限</span>`;
+    if (scopeSet.has('*') || matchPreset('full')) tierBadge = '<span class="badge warn">全权限</span>';
+    else if (matchPreset('dev')) tierBadge = '<span class="badge warn">读写 + 检查</span>';
+    else if (matchPreset('readonly')) tierBadge = '<span class="badge info">仅只读</span>';
+    const descParts = [];
+    if (readCnt) descParts.push(`只读 ${readCnt} 项`);
+    if (riskCnt) descParts.push(`写入/执行 ${riskCnt} 项`);
+    const detailBadges = rawScopes.map(s => {
+      const isRisk = s === '*' || MCP_RISK_SET.has(s);
+      const zh = MCP_SCOPE_LABEL.get(s);
+      return `<span class="badge ${isRisk ? 'warn' : 'info'}" title="${mcpEsc(s)}">${mcpEsc(zh || s)}</span>`;
+    }).join('');
     const cname = clientMap.get(g.client_id);
     const nLabel = g.node_id === '*' ? '全部节点' : (nodeMap.get(g.node_id) || '');
-    return `<tr>
+    return `<tr class="${risk ? 'row-risk' : ''}">
       <td>${cname ? `<div class="mcp-cell-title">${mcpEsc(cname)}${g.user_id ? ` <span class="badge mute">${mcpEsc(g.user_id)}</span>` : ''}</div>` : ''}<div class="mcp-sub">${mcpEsc(g.client_id)}${!cname && g.user_id ? ' · ' + mcpEsc(g.user_id) : ''}</div></td>
       <td><span class="badge mute">${mcpEsc(nLabel && nLabel !== g.node_id ? `${nLabel} · ${g.node_id}` : g.node_id)}</span></td>
       <td><code>${mcpEsc(g.workspace_id)}</code></td>
-      <td><div class="mcp-ws-tags">${scopes}</div></td>
-      <td class="mcp-col-act"><button class="btn sm" data-mcp-grant-del="${mcpEsc(g.id)}">撤销</button></td>
+      <td class="mcp-col-scopes">
+        <div class="mcp-scope-summary" title="${mcpEsc(rawScopes.join(' '))}">
+          ${tierBadge}
+          <span class="mcp-scope-desc">${mcpEsc(descParts.join(' · ') || '0 项')}</span>
+          ${rawScopes.length ? '<button class="mcp-scope-more-btn" type="button" data-mcp-scope-toggle>明细</button>' : ''}
+        </div>
+        <div class="mcp-scope-detail-list" hidden>${detailBadges}</div>
+      </td>
+      <td class="mcp-col-act"><button class="btn sm danger-outline" data-mcp-grant-del="${mcpEsc(g.id)}">撤销</button></td>
     </tr>`;
   }).join('');
+  body.querySelectorAll('[data-mcp-scope-toggle]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const detail = btn.closest('td')?.querySelector('.mcp-scope-detail-list');
+      if (!detail) return;
+      detail.hidden = !detail.hidden;
+      btn.textContent = detail.hidden ? '明细' : '收起';
+    });
+  });
   body.querySelectorAll('[data-mcp-grant-del]').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        btn.textContent = '确认撤销';
+        setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = ''; btn.textContent = '撤销'; } }, 3500);
+        return;
+      }
       try {
         await api('DELETE', `/api/mcp/grants/${encodeURIComponent(btn.dataset.mcpGrantDel)}`);
         toast('已撤销授权');
         await loadMCP();
-      } catch (e) { toast('撤销失败：' + e.message); }
+      } catch (e) { toast('撤销失败：' + e.message, 'err'); }
     });
   });
 }
@@ -3555,15 +4047,36 @@ function renderMCPLocalWorkspaces() {
       btn.addEventListener('click', async () => {
         const id = btn.dataset.mcpWsPreset;
         const root = btn.dataset.mcpWsRoot;
-        if (!window.confirm(`确定向已授权 AI 开放整个 ${root}（默认只读，仍拦截 .env/私钥）？\n保存后需重启/重连本机 Agent 生效。`)) return;
+        const ok = await openConfirm({
+          title: `开放整个 ${root} 工作区`,
+          sub: '默认只读模式 · 保存后自动热同步至 Hub',
+          tone: 'warn',
+          danger: true,
+          text: `确定向已授权的 AI 客户端开放整个 ${root} 作为只读工作区吗？`,
+          callout: {
+            title: '开放范围提示',
+            text: '该快捷操作会暴露整个根目录的只读检索权限，仍会自动拦截 .env、私钥等敏感文件。',
+          },
+          items: [
+            '权限配置：仅开启只读与 Git 状态查询，默认关闭写入与命令执行',
+            '如需更细粒度控制，建议改为登记具体项目子目录',
+          ],
+          confirmLabel: '确认开放',
+        });
+        if (!ok) return;
         try {
           const res = await api('POST', '/api/mcp/local-workspaces', {
             workspace_id: id, name: root, root_path: root, enabled: true,
             read_enabled: true, write_enabled: false, git_enabled: true, tasks_enabled: false,
           });
           mcpState.localWS = res?.workspaces || [];
+          if (res?.hub_workspaces) {
+            mcpState.workspaces = res.hub_workspaces;
+            renderMCPWorkspaces();
+            renderMCPStatus();
+          }
           renderMCPLocalWorkspaces();
-          toast(`已添加 ${root}（只读），重启/重连 Agent 后生效`);
+          toast(res?.synced ? `已添加 ${root}（只读）并热同步至 Hub` : `已添加 ${root}（只读），Agent 将自动同步`);
         } catch (e) { toast('保存失败：' + e.message); }
       });
     });
@@ -3609,7 +4122,8 @@ function renderMCPLocalWorkspaces() {
       setChk('mcp-ws-git', ws.git_enabled);
       setChk('mcp-ws-tasks', ws.tasks_enabled);
       setChk('mcp-ws-any-cmd', ws.allow_any_command);
-      const editor = document.querySelector('.mcp-ws-editor');
+      setMCPWsEditor(true);
+      const editor = document.getElementById('mcp-ws-editor');
       if (editor?.scrollIntoView) editor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       const rootEl = document.getElementById('mcp-ws-root');
       if (rootEl) {
@@ -3625,8 +4139,13 @@ function renderMCPLocalWorkspaces() {
       try {
         const res = await api('DELETE', `/api/mcp/local-workspaces/${encodeURIComponent(id)}`);
         mcpState.localWS = res?.workspaces || [];
+        if (res?.hub_workspaces) {
+          mcpState.workspaces = res.hub_workspaces;
+          renderMCPWorkspaces();
+          renderMCPStatus();
+        }
         renderMCPLocalWorkspaces();
-        toast(`已移除工作区 ${id}`);
+        toast(res?.synced ? `已移除工作区 ${id} 并同步至 Hub` : `已移除工作区 ${id}`);
       } catch (e) { toast('移除失败：' + e.message); }
     });
   });
@@ -3640,57 +4159,122 @@ function renderMCPWorkspaces() {
     wrap.innerHTML = '<div class="mcp-empty">暂无已同步的工作区（在 Worker 的 <code>workspaces.yaml</code> 登记后自动上报）</div>';
     return;
   }
+  const activeGrants = (mcpState.grants || []).filter(g => !g.revoked_at || String(g.revoked_at).startsWith('0001'));
   wrap.innerHTML = entries.map(([nodeID, list]) => {
     const items = list.map(ws => {
+      const grantCnt = activeGrants.filter(g =>
+        (g.node_id === '*' || g.node_id === nodeID) && (g.workspace_id === '*' || g.workspace_id === ws.workspace_id)
+      ).length;
       const tags = [
         ws.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge mute">禁用</span>',
         ws.read_enabled ? '<span class="badge info">只读</span>' : '',
         ws.write_enabled ? '<span class="badge warn">可写</span>' : '',
         ws.git_enabled ? '<span class="badge info">Git</span>' : '',
         ws.tasks_enabled ? '<span class="badge info">检查任务</span>' : '',
+        ws.allow_any_command ? '<span class="badge warn">任意命令</span>' : '',
       ].filter(Boolean).join('');
       return `<div class="mcp-ws-item">
         <div>
           <div class="mcp-ws-name">${mcpEsc(ws.name || ws.workspace_id)}</div>
           <div class="mcp-sub">${mcpEsc(ws.workspace_id)}${ws.root_path ? ' · ' + mcpEsc(ws.root_path) : ''}</div>
         </div>
-        <div class="mcp-ws-tags">${tags}</div>
+        <div class="mcp-ws-right">
+          <div class="mcp-ws-tags">${tags}</div>
+          <span class="badge mute" title="命中该工作区的授权条数">${grantCnt} 条授权</span>
+          <button type="button" class="btn sm" data-ws-grant-node="${mcpEsc(nodeID)}" data-ws-grant-id="${mcpEsc(ws.workspace_id)}">去授权</button>
+        </div>
       </div>`;
     }).join('');
     return `<div class="mcp-ws-group">
-      <div class="mcp-ws-node"><span class="badge mute">${mcpEsc(nodeID)}</span><span>${list.length} 个工作区</span></div>
+      <div class="mcp-ws-node"><span class="badge mute">${mcpEsc(mcpNodeLabel(nodeID))}</span><span>${list.length} 个工作区</span></div>
       <div class="mcp-ws-items">${items}</div>
     </div>`;
+  }).join('');
+
+  wrap.querySelectorAll('[data-ws-grant-node]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetNode = btn.dataset.wsGrantNode || '';
+      const targetWs = btn.dataset.wsGrantId || '*';
+      setMCPGrantPanel(true);
+      const wsInput = document.getElementById('mcp-grant-ws');
+      if (wsInput) wsInput.value = targetWs;
+      const nodesWrap = document.getElementById('mcp-grant-nodes');
+      if (nodesWrap && targetNode) {
+        nodesWrap.querySelectorAll('input[type=checkbox]').forEach(cb => {
+          cb.checked = cb.value === targetNode;
+        });
+      }
+      updateMCPGrantSummary();
+      const panel = document.getElementById('mcp-grant-panel');
+      if (panel?.scrollIntoView) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      toast(`已预填 ${mcpNodeLabel(targetNode)} / ${targetWs}，确认权限后点击「添加授权」`);
+    });
+  });
+}
+
+function syncMCPAuditFilters() {
+  const nodeSel = document.getElementById('mcp-audit-node');
+  const clientSel = document.getElementById('mcp-audit-client');
+  if (nodeSel) {
+    const prev = nodeSel.value;
+    const ids = Array.from(new Set([
+      ...Object.keys(mcpState.workspaces || {}),
+      ...(state.overview?.nodes || []).map(n => n.node_id || n.id),
+    ])).filter(Boolean);
+    nodeSel.innerHTML = '<option value="">全部节点</option>' + ids.map(id =>
+      `<option value="${mcpEsc(id)}">${mcpEsc(mcpNodeLabel(id))}</option>`
+    ).join('');
+    if (prev) nodeSel.value = prev;
+  }
+  if (clientSel) {
+    const prev = clientSel.value;
+    clientSel.innerHTML = '<option value="">全部客户端</option>' + (mcpState.clients || []).map(c =>
+      `<option value="${mcpEsc(c.client_id)}">${mcpEsc(c.client_name || c.client_id)}</option>`
+    ).join('');
+    if (prev) clientSel.value = prev;
+  }
+}
+
+function renderMCPAuditRows() {
+  const body = document.getElementById('mcp-audit-body');
+  if (!body) return;
+  const want = mcpState.auditResult || '';
+  const logs = (mcpState.audits || []).filter(a => {
+    if (!want) return true;
+    if (want === 'error') return a.result !== 'ok' && a.result !== 'denied';
+    return a.result === want;
+  });
+  if (!logs.length) {
+    body.innerHTML = '<tr><td colspan="6" class="mcp-empty">暂无匹配的 MCP 调用记录</td></tr>';
+    return;
+  }
+  body.innerHTML = logs.map(a => {
+    const cls = a.result === 'ok' ? 'ok' : (a.result === 'denied' ? 'warn' : 'err');
+    const rowCls = a.result === 'ok' ? '' : (a.result === 'denied' ? 'row-warn' : 'row-err');
+    const target = [a.node_id ? mcpNodeLabel(a.node_id) : '', a.workspace_id].filter(Boolean).join(' / ') || '—';
+    return `<tr class="${rowCls}">
+      <td>${mcpEsc(mcpFmtTime(a.created_at))}</td>
+      <td class="mcp-sub">${mcpEsc(a.client_id || '—')}</td>
+      <td>${mcpEsc(target)}</td>
+      <td><code>${mcpEsc(a.tool_name || a.operation || '—')}</code></td>
+      <td><span class="badge ${cls}">${mcpEsc(a.result)}${a.error_code ? ' · ' + mcpEsc(a.error_code) : ''}</span></td>
+      <td class="mcp-col-num">${Number(a.duration_ms || 0)} ms</td>
+    </tr>`;
   }).join('');
 }
 
 async function loadMCPAudit() {
   const body = document.getElementById('mcp-audit-body');
   if (!body) return;
-  const node = document.getElementById('mcp-audit-node')?.value.trim() || '';
-  const client = document.getElementById('mcp-audit-client')?.value.trim() || '';
+  const node = document.getElementById('mcp-audit-node')?.value || '';
+  const client = document.getElementById('mcp-audit-client')?.value || '';
   const q = new URLSearchParams({ limit: '50' });
   if (node) q.set('node_id', node);
   if (client) q.set('client_id', client);
   try {
     const res = await api('GET', '/api/mcp/audit?' + q.toString());
-    const logs = res?.audits || [];
-    if (!logs.length) {
-      body.innerHTML = '<tr><td colspan="6" class="mcp-empty">暂无匹配的 MCP 调用记录</td></tr>';
-      return;
-    }
-    body.innerHTML = logs.map(a => {
-      const cls = a.result === 'ok' ? 'ok' : (a.result === 'denied' ? 'warn' : 'err');
-      const target = [a.node_id, a.workspace_id].filter(Boolean).join(' / ') || '—';
-      return `<tr>
-        <td>${mcpEsc(mcpFmtTime(a.created_at))}</td>
-        <td class="mcp-sub">${mcpEsc(a.client_id || '—')}</td>
-        <td>${mcpEsc(target)}</td>
-        <td><code>${mcpEsc(a.tool_name || a.operation || '—')}</code></td>
-        <td><span class="badge ${cls}">${mcpEsc(a.result)}${a.error_code ? ' · ' + mcpEsc(a.error_code) : ''}</span></td>
-        <td>${Number(a.duration_ms || 0)} ms</td>
-      </tr>`;
-    }).join('');
+    mcpState.audits = res?.audits || [];
+    renderMCPAuditRows();
   } catch (e) {
     body.innerHTML = `<tr><td colspan="6" class="mcp-empty">加载审计失败：${mcpEsc(e.message)}</td></tr>`;
   }
