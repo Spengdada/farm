@@ -44,6 +44,8 @@
 - **L2 无域名（局域网 / WireGuard / 纯 IP）**：运行 `./farm mcp --listen :8787 --auth token`，自动生成 Bearer Token；用 `./farm mcp config --mode token --addr <IP>:8787 --token <TOKEN>` 生成客户端配置。
 - **L3 有域名（Gemini / ChatGPT / Claude.ai）**：在 Hub `nodes.yaml` 启用 `mcp.enabled: true` + `domain` + `auto_tls: true`（或 `behind_proxy: true` 接 Nginx），重启 Hub 后运行 `./farm mcp config --mode domain --domain <你的域名> --check` 自检，并在 `farm ui` →「MCP」页面分配最小权限授权（接入 Gemini 时还可按需开启「Gemini 省确认模式」）。
 
+> 完整的 3 档配置、Gemini 连接器联调、Nginx 反代模板、工作区权限与排错指南见 **[mcp.md](mcp.md)**。
+
 ## 接真机
 
 在常开的 Linux 机器上装 hub（从 GitHub Release 下载，不需要 git 或源码）：
@@ -86,6 +88,7 @@ farm login https://<hub>:8710 --token <管理员令牌>
 
 也可以 `farm ui` →「设备 → 添加设备」：设置页直接改系统（切换按钮）、任务位、任务池和任务派发强度；不了解派发强度就选默认（按设备性能自动调整），CLI 添加始终用默认。面板向导同样要 hub 配好 `mesh.network_secret` 与 `kit-assets`。
 
+- MCP 全平台与 Gemini 详细接入教程：[mcp.md](mcp.md)
 - hub 的详细部署和升级：[deploy-hub.md](deploy-hub.md)
 - 安装包资产与手工接设备：[onboard-device.md](onboard-device.md)
 - 安全模型：[../design/security.md](../design/security.md)

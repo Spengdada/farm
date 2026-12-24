@@ -46,6 +46,7 @@
 ### 开始使用
 
 - [README（项目首页）](https://github.com/Spengdada/farm#readme)
+- [MCP 全平台接入完整指南（含 Gemini）](https://github.com/Spengdada/farm/blob/main/docs/guide/mcp.md)
 - [快速开始](https://github.com/Spengdada/farm/blob/main/docs/guide/quickstart.md)
 - [部署 Hub](https://github.com/Spengdada/farm/blob/main/docs/guide/deploy-hub.md)
 - [接入设备](https://github.com/Spengdada/farm/blob/main/docs/guide/onboard-device.md)

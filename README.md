@@ -123,7 +123,7 @@ farm node add win-demo --os windows --alias 我的电脑 --show-token
 
 ## MCP 接入（3 档零门槛）
 
-无需下载独立插件，也无需为了试用被迫购买域名。同一个 `farm` 单二进制内置 **L1 / L2 / L3 三档接入方案**，按你的 AI 客户端与网络环境任选其一即可：
+无需下载独立插件，也无需为了试用被迫购买域名。同一个 `farm` 单二进制内置 **L1 / L2 / L3 三档接入方案**，按你的 AI 客户端与网络环境任选其一即可（完整步骤、Nginx 反代模板、工作区 YAML 与常见问题排查见 **[MCP 全平台接入指南](docs/guide/mcp.md)**）：
 
 | 档位 | 适用 AI 客户端 / 场景 | 启动方式（同一 `farm` 二进制） | 传输协议与鉴权 |
 | --- | --- | --- | --- |
@@ -205,6 +205,7 @@ Farm 1.0.4 针对 **Google Gemini** 的自定义 MCP 接入做了专门适配与
 | 文档 | 内容说明 |
 | --- | --- |
 | [快速开始](docs/guide/quickstart.md) | 本机 2 分钟跑通 Hub + Agent + UI + MCP 的最短路径 |
+| [MCP 接入完整指南](docs/guide/mcp.md) | **1.0.4 详解**：L1/L2/L3 三档配置、Gemini 接入与省确认模式、Nginx 反代与排查 |
 | [部署 Hub](docs/guide/deploy-hub.md) | 云服务器安装、固定 IP 自检、配置项、备份与升级 |
 | [接入设备](docs/guide/onboard-device.md) | Windows / Linux 在线命令接入、安装包向导与跨 NAT 组网 |
 | [架构设计](docs/design/architecture.md) | 通信协议、任务五态机、调度与代码模块划分 |
@@ -237,7 +238,7 @@ make release        # 交叉编译 linux/amd64、linux/arm64、windows/amd64 + S
 cmd/farm/          统一入口（hub / agent / ui / mcp / CLI）
 cmd/farm-mcp/      旧版独立 stdio MCP 入口（兼容保留）
 internal/          hub、agent、mcpserver、storage、cli、ui、workspace、kit……
-docs/guide/        快速开始、Hub 部署、设备接入指南
+docs/guide/        快速开始、MCP 接入指南、Hub 部署、设备接入指南
 docs/design/       架构设计与安全设计
 tools/             一键安装与部署脚本
 ```
