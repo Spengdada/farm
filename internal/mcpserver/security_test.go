@@ -210,15 +210,15 @@ func TestOAuthCrossMatrixAndRevocationAndTwoLeg4G(t *testing.T) {
 	tokA, _ := authorizeAndExchange(t, ts.URL, cA, "test-admin-secret", "nodes:read", "workspace:read", "files:read", "files:download")
 	tokB, _ := authorizeAndExchange(t, ts.URL, cB, "user-b-secret", "nodes:read", "workspace:read", "files:read")
 
-	// 精确授权：userA/cA 仅能读 jiangning/ws1 与 lte1/ws1
+	// 精确授权：userA/cA 仅能读 dev-win1/ws1 与 lte1/ws1
 	gidA, err := gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
-		ClientID: cA, UserID: "admin", NodeID: "jiangning", WorkspaceID: "ws1", Scope: "nodes:read workspace:read files:read",
+		ClientID: cA, UserID: "admin", NodeID: "dev-win1", WorkspaceID: "ws1", Scope: "nodes:read workspace:read files:read",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
-		ClientID: cA, UserID: "admin", NodeID: "lte1", WorkspaceID: "totry_front", Scope: "files:download",
+		ClientID: cA, UserID: "admin", NodeID: "lte1", WorkspaceID: "demo_web", Scope: "files:download",
 	})
 	// userB/cB 仅能读 lte1/ws2
 	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
@@ -250,26 +250,26 @@ func TestOAuthCrossMatrixAndRevocationAndTwoLeg4G(t *testing.T) {
 	sidA := initSess(tokA)
 	sidB := initSess(tokB)
 
-	// 越权组合：cA 读 ws2 必须拒绝；cB 读 jiangning/ws1 必须拒绝
-	if out := call(tokA, sidA, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"jiangning","workspace_id":"ws2","path":"a.txt"}}}`); !strings.Contains(out, "无权访问") {
+	// 越权组合：cA 读 ws2 必须拒绝；cB 读 dev-win1/ws1 必须拒绝
+	if out := call(tokA, sidA, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"dev-win1","workspace_id":"ws2","path":"a.txt"}}}`); !strings.Contains(out, "无权访问") {
 		t.Fatalf("expected cA denied on ws2, got: %s", out)
 	}
-	if out := call(tokB, sidB, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"jiangning","workspace_id":"ws1","path":"a.txt"}}}`); !strings.Contains(out, "无权访问") {
-		t.Fatalf("expected cB denied on jiangning/ws1, got: %s", out)
+	if out := call(tokB, sidB, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"dev-win1","workspace_id":"ws1","path":"a.txt"}}}`); !strings.Contains(out, "无权访问") {
+		t.Fatalf("expected cB denied on dev-win1/ws1, got: %s", out)
 	}
 
 	// 撤销 grant 后旧 Token 立即失效
 	if err := gw.store.RevokeMCPGrant(context.Background(), gidA); err != nil {
 		t.Fatal(err)
 	}
-	if out := call(tokA, sidA, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"jiangning","workspace_id":"ws1","path":"a.txt"}}}`); !strings.Contains(out, "无权访问") {
+	if out := call(tokA, sidA, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"dev-win1","workspace_id":"ws1","path":"a.txt"}}}`); !strings.Contains(out, "无权访问") {
 		t.Fatalf("revoked grant still allowed access! got: %s", out)
 	}
 
 	// 验证 4G 两段流量口径：Range 请求 4 字节，文件 22 字节 → w2h=22, h2c=4
 	// 保守预占按 max_size=32 检查，因此把测试日配额设为 32
 	gw.opt.MeteredDailyBytes = 32
-	dlOut := call(tokA, sidA, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html","max_size":32}}}`)
+	dlOut := call(tokA, sidA, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"demo_web","path":"index.html","max_size":32}}}`)
 	var dlRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`

@@ -30,7 +30,7 @@ type fakeBackend struct {
 
 func (f *fakeBackend) ListNodes(ctx context.Context) ([]protocol.NodeView, error) {
 	return []protocol.NodeView{
-		{NodeID: "jiangning", Alias: "江宁", OS: "windows", ConnStatus: protocol.Online, LastSeenAt: time.Now()},
+		{NodeID: "dev-win1", Alias: "开发机A", OS: "windows", ConnStatus: protocol.Online, LastSeenAt: time.Now()},
 		{NodeID: "lte1", Alias: "4G节点", OS: "linux", ConnStatus: protocol.Online, Metered: true, LastSeenAt: time.Now()},
 	}, nil
 }
@@ -49,12 +49,12 @@ func (f *fakeBackend) AuthenticateUser(cred string) (string, bool) {
 
 func (f *fakeBackend) GetWorkspaceSummaries(nodeID string) []protocol.WorkspaceSummary {
 	return []protocol.WorkspaceSummary{
-		{WorkspaceID: "totry_front", Name: "前端项目", NodeID: nodeID, Enabled: true, ReadEnabled: true, WriteEnabled: true},
+		{WorkspaceID: "demo_web", Name: "前端项目", NodeID: nodeID, Enabled: true, ReadEnabled: true, WriteEnabled: true},
 	}
 }
 
 func (f *fakeBackend) GetJob(ctx context.Context, jobID string) (*protocol.JobView, error) {
-	return &protocol.JobView{JobID: jobID, TargetNode: "jiangning", Status: protocol.Done, ExitCode: 0, UpdatedAt: time.Now()}, nil
+	return &protocol.JobView{JobID: jobID, TargetNode: "dev-win1", Status: protocol.Done, ExitCode: 0, UpdatedAt: time.Now()}, nil
 }
 
 func (f *fakeBackend) WorkspaceCall(ctx context.Context, nodeID string, req protocol.WorkspaceRequest) (protocol.WorkspaceResponse, error) {
@@ -219,7 +219,7 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 
 	// 无 Grant 时 farm_list_nodes 应返回空列表
 	_, _, emptyNodes := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
-	if strings.Contains(emptyNodes, "江宁") {
+	if strings.Contains(emptyNodes, "开发机A") {
 		t.Fatalf("new client should have zero workspace/node grants by default! got: %s", emptyNodes)
 	}
 
@@ -227,41 +227,41 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
 		ClientID:    reg.ClientID,
 		UserID:      "user-b",
-		NodeID:      "jiangning",
-		WorkspaceID: "totry_front",
+		NodeID:      "dev-win1",
+		WorkspaceID: "demo_web",
 		Scope:       "nodes:read workspace:read files:read files:download files:upload tasks:run",
 	})
 	_, _, stillEmpty := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
-	if strings.Contains(stillEmpty, "江宁") {
+	if strings.Contains(stillEmpty, "开发机A") {
 		t.Fatalf("UserID isolation broken! admin accessed user-b grant: %s", stillEmpty)
 	}
 
-	// 给 admin 显式授权 jiangning/totry_front 及 lte1/totry_front
+	// 给 admin 显式授权 dev-win1/demo_web 及 lte1/demo_web
 	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
 		ClientID:    reg.ClientID,
 		UserID:      "admin",
-		NodeID:      "jiangning",
-		WorkspaceID: "totry_front",
+		NodeID:      "dev-win1",
+		WorkspaceID: "demo_web",
 		Scope:       "nodes:read workspace:read files:read files:download files:upload tasks:run",
 	})
 	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
 		ClientID:    reg.ClientID,
 		UserID:      "admin",
 		NodeID:      "lte1",
-		WorkspaceID: "totry_front",
+		WorkspaceID: "demo_web",
 		Scope:       "files:download",
 	})
 
 	_, _, nodesOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_list_nodes","arguments":{}}}`)
-	if !strings.Contains(nodesOut, "江宁") {
-		t.Fatalf("expected authorized node jiangning, got: %s", nodesOut)
+	if !strings.Contains(nodesOut, "开发机A") {
+		t.Fatalf("expected authorized node dev-win1, got: %s", nodesOut)
 	}
 
 	// 4. 多段 Range 下载会话 + HEAD 不扣流量
 	// 注意：WorkspaceCall(WsReadFile) 每次读取完整文件，因此 4G 节点按 max_size 保守预占、
 	// 并按实际 Agent→Hub（w2h=22B）结算。此处调大测试配额至 48B、max_size=24B 以覆盖预占与拦截。
 	gw.opt.MeteredDailyBytes = 48
-	_, _, dlOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"totry_front","path":"index.html","max_size":24}}}`)
+	_, _, dlOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_create_download_link","arguments":{"node_id":"lte1","workspace_id":"demo_web","path":"index.html","max_size":24}}}`)
 	var dlRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`
@@ -311,7 +311,7 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 	}
 
 	// 5. 异步 farm_run_check 返回 task_id，随后查询得到结果
-	_, _, chkOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"jiangning","workspace_id":"totry_front","task":"build"}}}`)
+	_, _, chkOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"dev-win1","workspace_id":"demo_web","task":"build"}}}`)
 	var chkRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`
@@ -332,11 +332,11 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 	}
 
 	// 5b. farm_run_check 支持传 command + work_subdir 透传给 Worker，两者都空则报错
-	_, _, badChk := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"jiangning","workspace_id":"totry_front"}}}`)
+	_, _, badChk := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"dev-win1","workspace_id":"demo_web"}}}`)
 	if !strings.Contains(badChk, "缺少 task 或 command") {
 		t.Fatalf("expected missing task/command error, got %s", badChk)
 	}
-	_, _, cmdOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"jiangning","workspace_id":"totry_front","command":"npm test","work_subdir":"apps/web"}}}`)
+	_, _, cmdOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"farm_run_check","arguments":{"node_id":"dev-win1","workspace_id":"demo_web","command":"npm test","work_subdir":"apps/web"}}}`)
 	var cmdRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`
@@ -360,7 +360,7 @@ func TestOAuthIsolationAndDefaultZeroGrantAndConcurrentRefresh(t *testing.T) {
 	}
 
 	// 6. Upload + Preview CSP
-	_, _, ulOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"farm_create_upload_link","arguments":{"node_id":"jiangning","workspace_id":"totry_front","path":"up.txt"}}}`)
+	_, _, ulOut := callMCP(accessTok, sid, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"farm_create_upload_link","arguments":{"node_id":"dev-win1","workspace_id":"demo_web","path":"up.txt"}}}`)
 	var ulRPC struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`
@@ -456,7 +456,7 @@ func TestOAuthConsentOneStepGrant(t *testing.T) {
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 		"credential":            {"test-admin-secret"},
-		"node_id":               {"jiangning"},
+		"node_id":               {"dev-win1"},
 		"workspace_id":          {"*"},
 		"scope":                 {"nodes:read", "workspace:read"},
 	})
@@ -509,8 +509,8 @@ func TestOAuthConsentOneStepGrant(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	_ = resp.Body.Close()
-	if len(out.Result.Content) == 0 || !strings.Contains(out.Result.Content[0].Text, "jiangning") {
-		t.Fatalf("expected one-step OAuth consent to immediately authorize jiangning, got: %+v", out.Result.Content)
+	if len(out.Result.Content) == 0 || !strings.Contains(out.Result.Content[0].Text, "dev-win1") {
+		t.Fatalf("expected one-step OAuth consent to immediately authorize dev-win1, got: %+v", out.Result.Content)
 	}
 }
 

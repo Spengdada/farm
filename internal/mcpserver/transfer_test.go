@@ -21,7 +21,7 @@ func saveTestFileCap(t *testing.T, gw *Gateway, rawTok, nodeID, op, relPath stri
 		ClientID:     "client-test",
 		UserID:       "admin",
 		NodeID:       nodeID,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		Operation:    op,
 		RelativePath: relPath,
 		MaxSize:      1024,
@@ -52,7 +52,7 @@ func TestUploadCapOrderAndAtomicity(t *testing.T) {
 
 	// 1. 正常上传成功后，授权失效。
 	tokOK := "upload-ok-tok"
-	saveTestFileCap(t, gw, tokOK, "jiangning", "upload", "ok.txt", time.Now().Add(time.Minute), 1)
+	saveTestFileCap(t, gw, tokOK, "dev-win1", "upload", "ok.txt", time.Now().Add(time.Minute), 1)
 	if sc := doUploadReq(t, ts.URL, tokOK, "hello"); sc != http.StatusOK {
 		t.Fatalf("expected 200 on first upload, got %d", sc)
 	}
@@ -66,7 +66,7 @@ func TestUploadCapOrderAndAtomicity(t *testing.T) {
 
 	// 2. 节点并发已满，返回 429，授权仍然有效；释放后可正常上传。
 	tokBusy := "upload-busy-tok"
-	saveTestFileCap(t, gw, tokBusy, "jiangning", "upload", "busy.txt", time.Now().Add(time.Minute), 1)
+	saveTestFileCap(t, gw, tokBusy, "dev-win1", "upload", "busy.txt", time.Now().Add(time.Minute), 1)
 	for i := 0; i < cap(gw.transferSem); i++ {
 		gw.transferSem <- struct{}{}
 	}
@@ -91,7 +91,7 @@ func TestUploadCapOrderAndAtomicity(t *testing.T) {
 
 	// 3. 两个请求同时使用同一授权，最多一个成功。
 	tokRace := "upload-race-tok"
-	saveTestFileCap(t, gw, tokRace, "jiangning", "upload", "race.txt", time.Now().Add(time.Minute), 1)
+	saveTestFileCap(t, gw, tokRace, "dev-win1", "upload", "race.txt", time.Now().Add(time.Minute), 1)
 	var okCount, denyCount atomic.Int32
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -119,7 +119,7 @@ func TestUploadCapOrderAndAtomicity(t *testing.T) {
 
 	// 4. 授权过期，不能上传。
 	tokExp := "upload-exp-tok"
-	saveTestFileCap(t, gw, tokExp, "jiangning", "upload", "exp.txt", time.Now().Add(-time.Minute), 1)
+	saveTestFileCap(t, gw, tokExp, "dev-win1", "upload", "exp.txt", time.Now().Add(-time.Minute), 1)
 	if sc := doUploadReq(t, ts.URL, tokExp, "late"); sc != http.StatusForbidden {
 		t.Fatalf("expected 403 for expired upload cap, got %d", sc)
 	}
@@ -160,7 +160,7 @@ func TestPreviewCapNotConsumedWhenConcurrencyFull(t *testing.T) {
 	gw, ts, _ := newTestGateway(t)
 
 	tokPv := "preview-busy-tok"
-	saveTestFileCap(t, gw, tokPv, "jiangning", "preview", "index.html", time.Now().Add(time.Minute), 2)
+	saveTestFileCap(t, gw, tokPv, "dev-win1", "preview", "index.html", time.Now().Add(time.Minute), 2)
 
 	// 占满全局文件传输并发信号量
 	for i := 0; i < cap(gw.transferSem); i++ {
@@ -213,8 +213,8 @@ func TestDownloadMaxUsesAndMaxBytesAtomicReservation(t *testing.T) {
 		TokenHash:    storage.HashMCPToken(tokUses),
 		ClientID:     "client-test",
 		UserID:       "admin",
-		NodeID:       "jiangning",
-		WorkspaceID:  "totry_front",
+		NodeID:       "dev-win1",
+		WorkspaceID:  "demo_web",
 		Operation:    "download",
 		RelativePath: "big.txt",
 		MaxSize:      1024,
@@ -250,8 +250,8 @@ func TestDownloadMaxUsesAndMaxBytesAtomicReservation(t *testing.T) {
 		TokenHash:    storage.HashMCPToken(tokBytes),
 		ClientID:     "client-test",
 		UserID:       "admin",
-		NodeID:       "jiangning",
-		WorkspaceID:  "totry_front",
+		NodeID:       "dev-win1",
+		WorkspaceID:  "demo_web",
 		Operation:    "download",
 		RelativePath: "big.txt",
 		MaxSize:      1024,
@@ -306,7 +306,7 @@ func TestDownloadHeadDoesNotReadFileAndQuotaBlocksBeforeRead(t *testing.T) {
 		ClientID:     "client-test",
 		UserID:       "admin",
 		NodeID:       "lte1",
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		Operation:    "download",
 		RelativePath: "ghost.bin",
 		MaxSize:      1024,
@@ -364,8 +364,8 @@ func TestUploadPreflightFailuresDoNotConsumeCap(t *testing.T) {
 		TokenHash:    storage.HashMCPToken(tokSize),
 		ClientID:     "client-test",
 		UserID:       "admin",
-		NodeID:       "jiangning",
-		WorkspaceID:  "totry_front",
+		NodeID:       "dev-win1",
+		WorkspaceID:  "demo_web",
 		Operation:    "upload",
 		RelativePath: "small.txt",
 		MaxSize:      10,
@@ -389,7 +389,7 @@ func TestUploadPreflightFailuresDoNotConsumeCap(t *testing.T) {
 		ClientID:     "client-test",
 		UserID:       "admin",
 		NodeID:       "lte1",
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		Operation:    "upload",
 		RelativePath: "lte.txt",
 		MaxSize:      1024,
@@ -465,7 +465,7 @@ func TestDownloadGetPreReservesAndZeroWorkspaceCallsOnQuotaExceeded(t *testing.T
 		ClientID:     "client-test",
 		UserID:       "admin",
 		NodeID:       "lte1",
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		Operation:    "download",
 		RelativePath: "secret.txt",
 		MaxSize:      100,
@@ -511,7 +511,7 @@ func TestDownloadRangeChargesFullW2HAndSeparateH2C(t *testing.T) {
 		ClientID:     "client-test",
 		UserID:       "admin",
 		NodeID:       "lte1",
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		Operation:    "download",
 		RelativePath: "large.bin",
 		MaxSize:      int64(fullSize),
@@ -586,8 +586,8 @@ func TestDownloadMaxSizeEnforced(t *testing.T) {
 		TokenHash:    storage.HashMCPToken(tok),
 		ClientID:     "client-test",
 		UserID:       "admin",
-		NodeID:       "jiangning",
-		WorkspaceID:  "totry_front",
+		NodeID:       "dev-win1",
+		WorkspaceID:  "demo_web",
 		Operation:    "download",
 		RelativePath: "oversized.bin",
 		MaxSize:      20, // 实际文件 50 > 20

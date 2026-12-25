@@ -97,7 +97,7 @@ func TestCallWorkspaceRoundTrip(t *testing.T) {
 	resp, err := srv.CallWorkspace(ctx, "new-node", protocol.WorkspaceRequest{
 		RequestID:    "req2",
 		Operation:    protocol.WsReadFile,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "README.md",
 	})
 	if err != nil || !resp.OK {

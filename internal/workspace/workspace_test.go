@@ -25,7 +25,7 @@ func setupTestWorkspace(t *testing.T) (*Executor, string) {
 		}
 	}
 	mustWrite("src/main.ts", "import { createRouter } from './router'\nexport const app = createRouter()\n")
-	mustWrite("package.json", `{"name":"totry_front","version":"1.0.0"}`)
+	mustWrite("package.json", `{"name":"demo_web","version":"1.0.0"}`)
 	mustWrite("node_modules/pkg/index.js", "ignored")
 	mustWrite(".env", "SECRET=supersecretvalue123")
 	mustWrite("keys/server.pem", "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----")
@@ -40,7 +40,7 @@ func setupTestWorkspace(t *testing.T) (*Executor, string) {
 
 	reg, err := NewRegistryFromConfigs([]Config{
 		{
-			WorkspaceID:  "totry_front",
+			WorkspaceID:  "demo_web",
 			Name:         "前端项目",
 			RootPath:     root,
 			Enabled:      true,
@@ -57,7 +57,7 @@ func setupTestWorkspace(t *testing.T) (*Executor, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Executor{Registry: reg, NodeID: "jiangning"}, root
+	return &Executor{Registry: reg, NodeID: "dev-win1"}, root
 }
 
 func TestPathSecurity(t *testing.T) {
@@ -77,7 +77,7 @@ func TestPathSecurity(t *testing.T) {
 		resp := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 			RequestID:    "r1",
 			Operation:    protocol.WsReadFile,
-			WorkspaceID:  "totry_front",
+			WorkspaceID:  "demo_web",
 			RelativePath: bp,
 		})
 		if resp.OK {
@@ -93,7 +93,7 @@ func TestListReadSearchFiles(t *testing.T) {
 	lr := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:   "list1",
 		Operation:   protocol.WsListFiles,
-		WorkspaceID: "totry_front",
+		WorkspaceID: "demo_web",
 		Args:        json.RawMessage(`{"recursive":true}`),
 	})
 	if !lr.OK {
@@ -111,7 +111,7 @@ func TestListReadSearchFiles(t *testing.T) {
 	rr := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:    "read1",
 		Operation:    protocol.WsReadFile,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "src/main.ts",
 	})
 	if !rr.OK || !strings.Contains(string(rr.Data), "createRouter") {
@@ -120,7 +120,7 @@ func TestListReadSearchFiles(t *testing.T) {
 	br := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:    "read-bin",
 		Operation:    protocol.WsReadFile,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "bin/data.bin",
 	})
 	if br.OK || br.ErrorCode != "binary_file" {
@@ -131,7 +131,7 @@ func TestListReadSearchFiles(t *testing.T) {
 	sr := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:   "search1",
 		Operation:   protocol.WsSearchFiles,
-		WorkspaceID: "totry_front",
+		WorkspaceID: "demo_web",
 		Args:        json.RawMessage(`{"query":"createRouter"}`),
 	})
 	if !sr.OK || !strings.Contains(string(sr.Data), "src/main.ts") {
@@ -149,7 +149,7 @@ func TestWriteAndPatchAtomic(t *testing.T) {
 	rr := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:    "r",
 		Operation:    protocol.WsReadFile,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "src/main.ts",
 	})
 	var readData struct {
@@ -161,7 +161,7 @@ func TestWriteAndPatchAtomic(t *testing.T) {
 	wrBad := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:    "w-bad",
 		Operation:    protocol.WsWriteFile,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "src/main.ts",
 		Args:         json.RawMessage(`{"content":"oops","expected_sha256":"deadbeef"}`),
 	})
@@ -175,7 +175,7 @@ func TestWriteAndPatchAtomic(t *testing.T) {
 	prDry := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:    "p-dry",
 		Operation:    protocol.WsApplyPatch,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "src/main.ts",
 		Args:         prDryArgs,
 	})
@@ -192,7 +192,7 @@ func TestWriteAndPatchAtomic(t *testing.T) {
 	prApply := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:    "p-apply",
 		Operation:    protocol.WsApplyPatch,
-		WorkspaceID:  "totry_front",
+		WorkspaceID:  "demo_web",
 		RelativePath: "src/main.ts",
 		Args:         prApplyArgs,
 	})
@@ -212,7 +212,7 @@ func TestRunCheckAllowlistAndUnknownOp(t *testing.T) {
 	cr := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:   "c1",
 		Operation:   protocol.WsRunCheck,
-		WorkspaceID: "totry_front",
+		WorkspaceID: "demo_web",
 		Args:        json.RawMessage(`{"task":"build"}`),
 	})
 	if !cr.OK || !strings.Contains(string(cr.Data), "ok-build") {
@@ -223,7 +223,7 @@ func TestRunCheckAllowlistAndUnknownOp(t *testing.T) {
 	cu := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:   "c2",
 		Operation:   protocol.WsRunCheck,
-		WorkspaceID: "totry_front",
+		WorkspaceID: "demo_web",
 		Args:        json.RawMessage(`{"task":"rm -rf /"}`),
 	})
 	if cu.OK || cu.ErrorCode != "unknown_task" {
@@ -234,7 +234,7 @@ func TestRunCheckAllowlistAndUnknownOp(t *testing.T) {
 	uo := exec.Execute(context.Background(), protocol.WorkspaceRequest{
 		RequestID:   "u1",
 		Operation:   protocol.WorkspaceOp("SHELL"),
-		WorkspaceID: "totry_front",
+		WorkspaceID: "demo_web",
 	})
 	if uo.OK || uo.ErrorCode != "unsupported_op" {
 		t.Fatalf("expected unsupported_op, got %+v", uo)

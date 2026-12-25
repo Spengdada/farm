@@ -237,7 +237,7 @@ func TestMCPErrorClassification(t *testing.T) {
 
 	tok, _ := authorizeAndExchange(t, ts.URL, reg.ClientID, "test-admin-secret", "nodes:read", "files:read")
 	_, _ = gw.store.AddMCPGrant(context.Background(), storage.MCPGrant{
-		ClientID: reg.ClientID, UserID: "admin", NodeID: "jiangning", WorkspaceID: "ws1", Scope: "nodes:read files:read",
+		ClientID: reg.ClientID, UserID: "admin", NodeID: "dev-win1", WorkspaceID: "ws1", Scope: "nodes:read files:read",
 	})
 
 	initReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`))
@@ -271,22 +271,22 @@ func TestMCPErrorClassification(t *testing.T) {
 		t.Fatalf("expected -32602 for unknown tool, got sc=%d out=%+v", sc, out)
 	}
 	// 2. Scope 不足 → -32003
-	if sc, out := call(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_write_file","arguments":{"node_id":"jiangning","workspace_id":"ws1","path":"a.txt","content":"x"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrPermissionDenied {
+	if sc, out := call(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"farm_write_file","arguments":{"node_id":"dev-win1","workspace_id":"ws1","path":"a.txt","content":"x"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrPermissionDenied {
 		t.Fatalf("expected -32003 for missing scope, got sc=%d out=%+v", sc, out)
 	}
 	// 3. 工作区授权不足 → -32003
-	if sc, out := call(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"jiangning","workspace_id":"ws_denied","path":"a.txt"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrPermissionDenied {
+	if sc, out := call(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"dev-win1","workspace_id":"ws_denied","path":"a.txt"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrPermissionDenied {
 		t.Fatalf("expected -32003 for missing workspace grant, got sc=%d out=%+v", sc, out)
 	}
 	// 4. 节点离线 → -32002
-	eb.wsErr = errors.New("节点 jiangning 离线")
-	if sc, out := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"jiangning","workspace_id":"ws1","path":"a.txt"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrServiceUnavailable {
+	eb.wsErr = errors.New("节点 dev-win1 离线")
+	if sc, out := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"dev-win1","workspace_id":"ws1","path":"a.txt"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrServiceUnavailable {
 		t.Fatalf("expected -32002 for offline node, got sc=%d out=%+v", sc, out)
 	}
 	// 5. 资源繁忙 → -32004
 	eb.wsErr = nil
 	eb.wsResp = &protocol.WorkspaceResponse{OK: false, ErrorCode: "node_busy", Error: "节点并发已满"}
-	if sc, out := call(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"jiangning","workspace_id":"ws1","path":"a.txt"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrResourceExhausted {
+	if sc, out := call(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"farm_read_file","arguments":{"node_id":"dev-win1","workspace_id":"ws1","path":"a.txt"}}}`); sc != 200 || out.Error == nil || out.Error.Code != rpcErrResourceExhausted {
 		t.Fatalf("expected -32004 for node_busy, got sc=%d out=%+v", sc, out)
 	}
 }
