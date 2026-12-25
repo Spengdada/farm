@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  <b>简体中文</b> · <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
   <img alt="Version" src="https://img.shields.io/badge/version-1.0.4-2F7BF6?style=flat-square">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-3--Tier%20%7C%20OAuth%202.1-8B5CF6?style=flat-square">
   <img alt="AI Platforms" src="https://img.shields.io/badge/Gemini%20%7C%20ChatGPT%20%7C%20Claude-0EA5E9?style=flat-square">
@@ -34,6 +38,21 @@
 从 **1.0.4** 开始，Farm 将 **全栈 MCP 接入** 作为核心一等能力内置于同一个 `farm` 单二进制中：无论是本机运行的 Claude Desktop / Cursor / Claude Code，内网组网的私有 Agent，还是云端的 **Gemini / ChatGPT / Claude.ai**，都可以直接按最小权限安全读写跨机工作区、执行构建检查、检索代码并调度全舰队任务。
 
 > 支持系统：**Windows / Linux**（暂不支持 macOS）；全程预编译单二进制，**运行时无需安装 Go**。
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/assets/ui-mcp-dark.png" alt="Farm 1.0.4 MCP 网关控制台" width="100%">
+  <br>
+  <sub>独立 MCP 可视化控制台：3 档接入引导、最小权限授权规则、工作区热同步、调用审计与 Gemini 省确认模式</sub>
+</p>
+
+<details>
+  <summary>查看多端舰队概览面板（Windows / Linux / 4G 边缘节点实时状态）</summary>
+  <p align="center">
+    <img src="docs/assets/ui-overview-dark.png" alt="Farm 舰队总览面板" width="100%">
+  </p>
+</details>
 
 ## 1.0.4 重磅更新：MCP 全平台接入
 
