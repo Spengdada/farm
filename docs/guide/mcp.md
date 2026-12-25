@@ -57,6 +57,15 @@ farm mcp config --mode local
 - **任务与审计**：`farm_jobs`、`farm_job_info`、`farm_job_cancel`、`farm_job_resolve`、`farm_audit`
 - **节点运维**：`farm_node_set`、`farm_node_pause`、`farm_node_resume`、`farm_dispatch`
 
+### 4. 内置 AI 调用规范（已注入 MCP `instructions` 与工具描述）
+
+所有连接 Farm MCP 的 AI 客户端会在握手及拉取工具列表时自动获得以下约束：
+
+- **探测先行**：执行远端操作前先调用 `farm_ls` 并带 `specs=true`，确认目标设备显示名（备注名，`alias`）、在线状态与系统类型（`windows` / `linux`）。
+- **远端 Windows**：明确指定 `node`（优先用备注名），写 PowerShell 5.1 语法（用 `;` 分隔，不用 `&&` / `||`；有依赖关系的步骤用 `$ErrorActionPreference = 'Stop'` 或 `if ($?)` 保护），路径写绝对路径、不依赖 `~` / `$HOME`。
+- **远端 Linux**：明确指定对应 `node`，写 `bash`。
+- **本机命令**：优先用当前会话自带的 `pwsh` / shell 工具，不要绕道 `farm_run`。
+
 ---
 
 ## 二、L2 无域名接入（Streamable HTTP + Bearer Token）

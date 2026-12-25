@@ -632,7 +632,7 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request) {
 				"name":    ServerName,
 				"version": ServerVersion,
 			},
-			"instructions": "Farm 公网 MCP Gateway：请先调用 farm_list_nodes 和 farm_list_workspaces 确定目标设备与项目工作区。所有文件操作限定在已登记工作区内，不开放任意 Shell。",
+			"instructions": "Farm 公网 MCP Gateway：请先调用 farm_list_nodes 和 farm_list_workspaces 确定目标设备的显示名（备注名，alias）、系统类型（windows/linux）与项目工作区；回复用户时优先使用备注名。所有文件操作限定在已登记工作区内，不开放任意 Shell。",
 		}
 		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
 		return

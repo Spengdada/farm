@@ -21,11 +21,13 @@ const (
 // LocalServerVersion 可由 cmd/farm 注入，与主二进制版本保持一致。
 var LocalServerVersion = ServerVersion
 
-const LocalInstructions = "Farm 舰队：回复用户提到设备时，必须优先使用用户设置的显示名（备注名，即 farm_ls 返回的 alias 列）；" +
-	"不要直接用 node id（例如 node-a、node-b）称呼设备，必要时写成「备注名（node id）」。工具参数 node 推荐填备注名，也接受 node id；" +
-	"用户只给了名字时，先调用 farm_ls 按 alias 找到对应设备。"
+const LocalInstructions = "Farm 舰队 MCP 调用指引：" +
+	"1) 探测先行：执行远端操作前先调用 farm_ls(specs=true)，确认目标设备的显示名（备注名，alias）、在线状态与系统类型（windows/linux）；回复用户时必须优先用显示名（备注名），不要直接用 node id（必要时写成「备注名（node id）」），工具参数 node 优先填备注名。" +
+	"2) 远端 Windows 节点：明确指定 node，使用 PowerShell 5.1 语法（用 ; 分隔，禁用 && / ||；有前后依赖的步骤用 $ErrorActionPreference='Stop' 或 if ($?) 保护），路径一律写绝对路径、不依赖 ~ 或 $HOME（agent 常运行于 NT AUTHORITY\\SYSTEM）。" +
+	"3) 远端 Linux 节点：明确指定 node，使用 bash 语法。" +
+	"4) 本机命令：若当前会话自带本机 pwsh/shell 工具，优先在本机直接执行，不要绕道 farm_run；仅在操作远端节点或本机工具不可用时走 farm_run。"
 
-const localNodeParamDesc = "设备备注名（alias，优先）或 node id；回复用户时优先用该设备的显示名（备注名）"
+const localNodeParamDesc = "设备备注名（alias，优先，以 farm_ls 返回为准）或 node id；回复用户时优先用该设备的显示名（备注名）"
 
 type LocalRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -86,9 +88,9 @@ func LocalTools() []LocalTool {
 	return []LocalTool{
 		{
 			Name: "farm_ls",
-			Description: "列出全舰队状态。返回每台的 id / 用户设置的显示名（备注名，alias） / 在线状态 / 槽位 / CPU / 内存 / 磁盘。" +
-				"specs=true 追加硬件画像（CPU 型号、核数、运行时）。",
-			InputSchema: localObj(map[string]any{"specs": localBool("附带硬件画像")}),
+			Description: "列出全舰队状态。返回每台的 id / 显示名（备注名，alias） / 在线状态 / 槽位 / CPU / 内存 / 磁盘。" +
+				"调用 farm_run 前建议先带 specs=true，可确认目标节点的系统类型（windows/linux）与硬件画像（CPU、核数、运行时）。",
+			InputSchema: localObj(map[string]any{"specs": localBool("附带系统类型（windows/linux）与硬件画像，执行命令前建议开启")}),
 			run: func(a map[string]any) (string, bool) {
 				args := []string{"ls"}
 				if localTruthy(a["specs"]) {
@@ -96,21 +98,23 @@ func LocalTools() []LocalTool {
 				}
 				text, bad := runFarmCLI(args...)
 				if !bad {
-					text += "\n\n[回复用户时请用「名字」列的备注名称呼设备；id 列仅用于工具参数或括号补充]"
+					text += "\n\n[提示：回复用户用「名字」列备注名；远端 Windows 用 PowerShell 5.1（; 分隔，不用 &&/||，写绝对路径）；远端 Linux 用 bash；本机优先用当前会话自带 shell]"
 				}
 				return text, bad
 			},
 		},
 		{
 			Name: "farm_run",
-			Description: "在远端执行一条命令。node 与 pool 二选一：定点用 node，自动分摊用 pool=\"*\"。" +
-				"Windows 节点是 PowerShell、Linux 节点是 bash，命令里不要写 bash -lc 或 powershell -Command。" +
+			Description: "在远端节点执行命令（本机任务请优先用当前会话自带 pwsh/shell，不要绕道 farm_run）。调用前先用 farm_ls(specs=true) 确认目标 node 与 OS。" +
+				"node 与 pool 二选一：定点明确指定 node（优先用备注名），自动分摊用 pool=\"*\"。" +
+				"远端 Windows 节点走 PowerShell 5.1（用 ; 分隔，禁用 && / ||，有依赖用 $ErrorActionPreference='Stop' 或 if ($?)，路径写绝对路径且不依赖 ~/$HOME）；" +
+				"远端 Linux 节点走 bash。命令里不要套 bash -lc 或 powershell -Command。" +
 				"危险命令（reboot / dd / DROP TABLE 等）会被 hub 拒绝，除非 yes=true。",
 			InputSchema: localObj(map[string]any{
 				"node":    localStr(localNodeParamDesc + "；与 pool 二选一"),
 				"pool":    localStr("池名；自动分摊用 *，只挑同系统节点"),
 				"size":    map[string]any{"type": "string", "enum": []string{"auto", "small", "large"}, "description": "small 只挑快节点，large 允许全池"},
-				"command": localStr("要执行的命令，单条字符串"),
+				"command": localStr("要执行的命令（单条字符串）：Windows 写 PowerShell 5.1 语法（; 分隔，禁用 &&/||，用绝对路径）；Linux 写 bash；不要套外层 shell"),
 				"cwd":     localStr("工作目录，必须在受管目录内"),
 				"timeout": localInt("超时秒数，默认按类型取"),
 				"yes":     localBool("确认执行高危命令"),
